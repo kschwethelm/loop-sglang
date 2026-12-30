@@ -402,7 +402,9 @@ async def shell() -> None:
     completer = WordCompleter(commands)
     session = PromptSession("$ ", completer=completer)
     colors_enabled = "NO_COLOR" not in os.environ
-    max_steps = get_global_state().max_loop_depth
+    model_config = get_global_state().server_args.model_config
+    # Each reply's first token reports the prompt depth, which shared KV allows above the decode depth.
+    max_steps = max(model_config.loop_steps, model_config.prefill_loop_steps)
 
     try:
         if colors_enabled:

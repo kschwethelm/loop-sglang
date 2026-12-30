@@ -64,7 +64,10 @@ class ModelRunner:
         if isinstance(self.model.model, BaseLoopedModel):
             self.model.model.loop_cache_policy = config.loop_cache_policy
             self.num_kv_layers = self.model.model.num_kv_layers
-            logger.info_rank0(f"Loop steps: {self.model.model.loop_steps}")
+            logger.info_rank0(
+                f"Loop steps: decode={self.model.model.loop_steps}, "
+                f"prefill={self.model.model.prefill_loop_steps}"
+            )
         elif config.loop_cache_policy != "depth_indexed":
             raise ValueError(
                 f"KV cache policy {config.loop_cache_policy!r} requires a looped model"

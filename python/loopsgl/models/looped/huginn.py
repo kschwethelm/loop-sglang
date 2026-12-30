@@ -88,6 +88,7 @@ class HuginnModel(BaseLoopedModel):
         hf_config = cast(HuginnConfig, config.hf_config)
         super().__init__(
             loop_steps=config.loop_steps,
+            prefill_loop_steps=config.prefill_loop_steps,
             num_core_layers=hf_config.num_core_layers,
             num_prelude_layers=hf_config.num_prelude_layers,
             num_coda_layers=hf_config.num_coda_layers,

@@ -26,6 +26,7 @@ import numpy as np
 from loopsgl.benchmark.datasets import DATASET_MAPPING, DatasetRow, get_dataset
 from loopsgl.benchmark.utils import (
     get_warmup_requests,
+    measure_generation,
     prepare_sampling_params,
     replay_mean_decode_depth,
 )
@@ -170,41 +171,19 @@ def throughput_test_once(
         for params in sampling_params
     ]
     with profile_range(nvtx_label):
-        st = time.perf_counter()
-        if isinstance(prompt[0], str):
-            gen_out = backend.generate(prompt=prompt, sampling_params=sampling_params)
-        else:
-            gen_out = backend.generate(input_ids=prompt, sampling_params=sampling_params)
-        latency = time.perf_counter() - st
+        gen_out, result = measure_generation(
+            backend, prompt, sampling_params, [r.prompt_len for r in reqs], backend_name
+        )
 
     if nvtx_label is not None and ENV.ENABLE_NVTX:
         backend.flush_profile()
         # Nsight saves trace buffers asynchronously; keep workers alive after the measured range.
         time.sleep(1.0)
 
-    if len(gen_out) != len(reqs):
-        raise RuntimeError("The engine did not return every benchmark request.")
     for output, expected_len in zip(gen_out, expected_output_lens):
         if expected_len is not None and len(output["token_ids"]) != expected_len:
             raise RuntimeError("A fixed-length request did not return its requested token count.")
 
-    total_input_tokens = sum(r.prompt_len for r in reqs)
-    total_output_tokens = sum(len(o["token_ids"]) for o in gen_out)
-    result = {
-        "backend": backend_name,
-        "successful_requests": len(gen_out),
-        "total_latency": latency,
-        "total_input_tokens": total_input_tokens,
-        "total_output_tokens": total_output_tokens,
-        "num_retracted_reqs": backend.num_retracted_reqs,
-        "request_throughput": len(gen_out) / latency,
-        "input_throughput": total_input_tokens / latency,
-        "output_throughput": total_output_tokens / latency,
-        "total_throughput": (total_input_tokens + total_output_tokens) / latency,
-    }
-    timing = backend.get_server_info().get("cuda_event_timing")
-    if timing is not None:
-        result["cuda_event_timing"] = timing
     return result
 
 

@@ -205,18 +205,9 @@ class CDBScheduler(BaseScheduler):
         else:
             self.next_cohort_tokens.extend(tokens)
 
-    def _consume_gate(self, pending: tuple[list[CDBDecodeToken], GateOutput | None] | None) -> None:
-        if pending is None:
-            return
+    def _read_gate(self, pending: tuple[list[CDBDecodeToken], GateOutput | None]) -> list[bool]:
+        """Wait for the exit signals of a core step."""
         tokens, output = pending
-        current_tokens = {token.identity: token for token in self.core_ready_tokens}
-        if not any(
-            token.identity in current_tokens and current_tokens[token.identity].is_live
-            for token in tokens
-        ):
-            if output is not None:
-                output.release()
-            return
         if output is not None:
             with profile_range("cdb.gate_wait"):
                 output.copy_done_event.synchronize()
@@ -231,6 +222,21 @@ class CDBScheduler(BaseScheduler):
                 output_index = token.position - token.req.origin_input_len
                 delay = 0 if self.disable_lookahead_exit else 1
                 decisions[index] = token.depth >= depths[output_index] - delay
+        return decisions
+
+    def _consume_gate(self, pending: tuple[list[CDBDecodeToken], GateOutput | None] | None) -> None:
+        if pending is None:
+            return
+        tokens, output = pending
+        current_tokens = {token.identity: token for token in self.core_ready_tokens}
+        if not any(
+            token.identity in current_tokens and current_tokens[token.identity].is_live
+            for token in tokens
+        ):
+            if output is not None:
+                output.release()
+            return
+        decisions = self._read_gate(pending)
         exited: list[CDBDecodeToken] = []
         for token, exit_requested in zip(tokens, decisions):
             # A delayed result can refer to a token that already reached coda or was cancelled.
@@ -461,6 +467,35 @@ class CDBScheduler(BaseScheduler):
         )
         self._prelude_successors(waiting)
 
+    def _coda_is_due(self) -> bool:
+        return len(self.coda_ready_tokens) >= self.min_coda_batch_size
+
+    def _schedule_prefill(self) -> ScheduleBatch | None:
+        """Restore retracted requests and form the next prefill batch."""
+        if (
+            not self.recovery_deferred
+            and self.retraction_manager.runnable
+            and not any(req.kv.holds_kv for req in self.prefill_manager.pending_list)
+        ):
+            # Restore before fresh admission without draining other requests' token stages.
+            self.stream.wait_stream(self.model_runner.stream)
+            resumed = self.retraction_manager.resume_retracted_reqs()
+            if resumed:
+                self._prelude_successors(tuple(resumed))
+        if self.prefill_manager.runnable:
+            reserved = (
+                self.cache_manager.new_pages_required(self.decode_manager.running_reqs)
+                * self.cache_manager.page_size
+                if self.retraction_mode != "none"
+                else 0
+            )
+            return self.prefill_manager.schedule_next_batch(
+                self.prefill_budget,
+                reserved_size=reserved,
+                allow_new_requests=not (self.retraction_manager.runnable or self.recovery_deferred),
+            )
+        return None
+
     def get_next_batch_to_run(self) -> CDBBatchPlan | None:
         self._discard_dead_tokens()
         if not self.core_ready_tokens and self.pending_gate is not None:
@@ -472,35 +507,12 @@ class CDBScheduler(BaseScheduler):
             self.next_cohort_tokens.clear()
             if self.pending_result is None:
                 self._recover_boundary()
-        if len(self.coda_ready_tokens) >= self.min_coda_batch_size:
+        if self._coda_is_due():
             return CDBBatchPlan("coda", tokens=tuple(self.coda_ready_tokens))
         if not self.cohort_frozen and not self.draining_for_memory:
-            if (
-                not self.recovery_deferred
-                and self.retraction_manager.runnable
-                and not any(req.kv.holds_kv for req in self.prefill_manager.pending_list)
-            ):
-                # Restore before fresh admission without draining other requests' token stages.
-                self.stream.wait_stream(self.model_runner.stream)
-                resumed = self.retraction_manager.resume_retracted_reqs()
-                if resumed:
-                    self._prelude_successors(tuple(resumed))
-            if self.prefill_manager.runnable:
-                reserved = (
-                    self.cache_manager.new_pages_required(self.decode_manager.running_reqs)
-                    * self.cache_manager.page_size
-                    if self.retraction_mode != "none"
-                    else 0
-                )
-                batch = self.prefill_manager.schedule_next_batch(
-                    self.prefill_budget,
-                    reserved_size=reserved,
-                    allow_new_requests=not (
-                        self.retraction_manager.runnable or self.recovery_deferred
-                    ),
-                )
-                if batch is not None:
-                    return CDBBatchPlan("prefill", batch=batch)
+            batch = self._schedule_prefill()
+            if batch is not None:
+                return CDBBatchPlan("prefill", batch=batch)
         if self.core_ready_tokens:
             return CDBBatchPlan("core", tokens=tuple(self.core_ready_tokens))
         if self.coda_ready_tokens:

@@ -6,11 +6,13 @@ from __future__ import annotations
 import json
 import os
 import random
+import time
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from loopsgl.core import SamplingParams
 
 if TYPE_CHECKING:
+    from loopsgl import Engine
     from loopsgl.benchmark.datasets.common import DatasetRow
 
 _RequestT = TypeVar("_RequestT")
@@ -60,6 +62,66 @@ def replay_mean_decode_depth(reqs: list[DatasetRow], max_depth: int, minimum: in
     if not decode_tokens:
         raise ValueError("Replay requires decode tokens after the first outputs.")
     return depth_sum / decode_tokens
+
+
+def throughput_metrics(
+    backend_name: str,
+    *,
+    successful_requests: int,
+    total_latency: float,
+    total_input_tokens: int,
+    total_output_tokens: int,
+    num_retracted_reqs: int,
+) -> dict[str, Any]:
+    """Return generation counts with their rates over the elapsed time."""
+    return {
+        "backend": backend_name,
+        "successful_requests": successful_requests,
+        "total_latency": total_latency,
+        "total_input_tokens": total_input_tokens,
+        "total_output_tokens": total_output_tokens,
+        "num_retracted_reqs": num_retracted_reqs,
+        "request_throughput": successful_requests / total_latency,
+        "input_throughput": total_input_tokens / total_latency,
+        "output_throughput": total_output_tokens / total_latency,
+        "total_throughput": (total_input_tokens + total_output_tokens) / total_latency,
+    }
+
+
+def measure_generation(
+    engine: Engine,
+    prompts: list[str] | list[list[int]],
+    sampling_params: list[SamplingParams],
+    input_lengths: list[int],
+    backend_name: str = "engine",
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Return generation outputs and wall-clock throughput for the same call."""
+    if not prompts or len(prompts) != len(sampling_params) or len(prompts) != len(input_lengths):
+        raise ValueError("Generation requires matching nonempty prompts, parameters, and lengths.")
+    text_input = isinstance(prompts[0], str)
+    if any(isinstance(prompt, str) != text_input for prompt in prompts):
+        raise ValueError("Generation inputs must be all text or all token IDs.")
+    inputs = {"prompt" if text_input else "input_ids": prompts}
+    start = time.perf_counter()
+    outputs = engine.generate(**inputs, sampling_params=sampling_params)
+    elapsed = time.perf_counter() - start
+    if len(outputs) != len(prompts):
+        raise RuntimeError("The engine did not return every generation request.")
+    input_tokens = sum(input_lengths)
+    # Completion counts include terminal EOS tokens trimmed from returned token IDs.
+    output_tokens = sum(output["meta_info"]["completion_tokens"] for output in outputs)
+    metrics = throughput_metrics(
+        backend_name,
+        successful_requests=len(outputs),
+        total_latency=elapsed,
+        total_input_tokens=input_tokens,
+        total_output_tokens=output_tokens,
+        num_retracted_reqs=engine.num_retracted_reqs,
+    )
+    timing = engine.get_server_info().get("cuda_event_timing")
+    if timing is not None:
+        metrics["cuda_event_timing"] = timing
+    return outputs, metrics
 
 
 def prepare_sampling_params(

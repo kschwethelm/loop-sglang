@@ -43,6 +43,7 @@ class SchedulerBatchResultProcessor:
     free_req_resources: Callable[[Req], None]
     prefix_insert_limit: Callable[[Req], int | None]
     loop_steps: int
+    prefill_loop_steps: int
 
     def process_batch_result(
         self,
@@ -51,6 +52,7 @@ class SchedulerBatchResultProcessor:
         loop_steps: tuple[int, ...] | None = None,
     ) -> List[TokenIDOutput]:
         batch = forward_input.batch
+        default_depth = self.prefill_loop_steps if batch.is_prefill else self.loop_steps
         next_tokens = output.next_tokens_cpu.tolist()
         reply: List[TokenIDOutput] = []
         with self.cache_manager.lazy_free_region():
@@ -95,7 +97,7 @@ class SchedulerBatchResultProcessor:
                         stop_text=stop_text,
                         skip_special_tokens=params.skip_special_tokens,
                         loop_steps=(
-                            (loop_steps[i] if loop_steps is not None else self.loop_steps)
+                            (loop_steps[i] if loop_steps is not None else default_depth)
                             if params.return_loop_steps
                             else None
                         ),

@@ -28,6 +28,7 @@ class PrefillAdder:
     watermark: float
     has_running_reqs: bool
     reserve_decode: bool = False
+    reserved_prefill_size: int = 0
     admitted: int = 0
     log_input_tokens: int = 0
     log_hit_tokens: int = 0
@@ -59,19 +60,22 @@ class PrefillAdder:
         needed_pages = div_ceil(req.input_len, page_size) - div_ceil(cached_len, page_size)
         watermark = self.watermark if self.has_running_reqs else 0.0
         decode_size = self._decode_headroom(req) if self.has_running_reqs else 0
-        required_size = needed_pages * page_size + self.reserved_size + decode_size
-        if self.has_running_reqs and required_size > self.cache_manager.get_available_size(
-            watermark
+        required_size = needed_pages * page_size + self.reserved_prefill_size
+        reserved_decode = self.reserved_size + decode_size
+        if self.has_running_reqs and required_size > self.cache_manager.get_prefill_available_size(
+            reserved_decode, watermark
         ):
             return None
         self.cache_manager.lock(handle)
         if not self.has_running_reqs:
             try:
-                self.cache_manager.check_capacity(needed_pages)
+                self.cache_manager.check_capacity(needed_pages, is_prefill=True)
             except RuntimeError:
                 self.cache_manager.unlock(handle)
                 raise
-        if required_size > self.cache_manager.get_available_size(watermark):
+        if required_size > self.cache_manager.get_prefill_available_size(
+            reserved_decode, watermark
+        ):
             return self.cache_manager.unlock(handle)
 
         table_idx = self.table_manager.allocate()
@@ -100,9 +104,10 @@ class PrefillAdder:
         self.log_input_tokens += chunk_size
         # Budget the full remaining prompt so later admissions cannot strand a chunked prefill.
         page_size = self.cache_manager.page_size
-        self.reserved_size += (
+        self.reserved_prefill_size += (
             div_ceil(req.input_len, page_size) - div_ceil(cached_len, page_size)
-        ) * page_size + self._decode_headroom(req)
+        ) * page_size
+        self.reserved_size += self._decode_headroom(req)
         self.has_running_reqs = True
         # NOTE: update the tokens ids only; new pages will be allocated in the scheduler
         _slice = slice(cached_len, cached_len + chunk_size)

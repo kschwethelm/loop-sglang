@@ -60,6 +60,7 @@ class OuroModel(BaseLoopedModel):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__(
             loop_steps=config.loop_steps,
+            prefill_loop_steps=config.prefill_loop_steps,
             num_core_layers=config.num_layers,
             exit_threshold=config.loop_params.exit_threshold,
         )

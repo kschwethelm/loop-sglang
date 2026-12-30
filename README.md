@@ -1,27 +1,38 @@
-# Loop-SGLang
+# Loop-SGLang (ICLR 2027)
 
+[![ICLR 2027](https://img.shields.io/badge/ICLR-2027-4b44ce.svg)](https://openreview.net/forum?id=pluY5EzoJH)
 [![arXiv](https://img.shields.io/badge/arXiv-2608.09444-b31b1b.svg)](https://arxiv.org/abs/2608.09444)
 [![Project Page](https://img.shields.io/badge/Project-Page-blue.svg)](https://kschwethelm.github.io/continuous-depth-batching/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Loop-SGLang is a lightweight inference framework for looped language models built on [Mini-SGLang](https://github.com/sgl-project/mini-sglang) and [SGLang](https://github.com/sgl-project/sglang).
-It includes several features missing in standard inference frameworks, like efficient per-token early-exits via [Continuous Depth Batching](https://arxiv.org/abs/2608.09444) and looped KV cache sharing policies.
+**Official implementation of the paper "Depth-adaptive Inference of Looped Language Models via Continuous Depth Batching".**
+
+Loop-SGLang is a research inference framework for studying efficient serving of looped language models.
+It started as a fork of [Mini-SGLang](https://github.com/sgl-project/mini-sglang) and has progressively adopted [SGLang](https://github.com/sgl-project/sglang)’s runtime architecture to support evaluation under realistic serving conditions.
+Its primary focus is recurrent computation, adaptive depth, scheduling and KV cache management.
+The framework is under active development and is intended for research and experimentation.
+
+Loop-SGLang introduces the first efficient method for serving depth-adaptive looped language models via Continuous Depth Batching (CDB).
+CDB forms new batches between loop steps, allowing individual tokens to exit at different depths.
 
 ## Features for Looped Models
 
-- **Efficient scheduling**: Full-depth CB and depth-adaptive CDB schedulers.
+- **Efficient scheduling**: Full-depth CB and depth-adaptive CDB schedulers, including an optional C++ scheduler for CDB inspired by [LoopServe](https://arxiv.org/abs/2612.20507).
+- **Separate prefill and decode depths**: Configure different numbers of loop steps for prompt processing and token generation.
 - **Supported looped models**: All four [Ouro](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference) versions and [Huginn](https://huggingface.co/KristianS7/huginn-0125).
   Use our model forks for compatibility with Loop-SGLang: [forks on HF](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference).
 - **Looped KV caches**: Depth-indexed, last-exited, and fully shared looped KV policies.
 - **Downstream task evaluation**: [lm-eval](https://github.com/eleutherai/lm-evaluation-harness) integration, including continuation likelihood with forced decoding needed for evaluating early exits and shared KV caches.
 - **Runtime benchmarking**:  via `loopsgl.benchmark`.
-- **CDB paper reproduction**: Scripts in `shells` folder reproduce the results of [Continuous Depth Batching paper](https://arxiv.org/abs/2608.09444).
+
+## Reproducing the CDB Paper
+
+The [experiment guide](experiments/cdb-paper/README.md) maps the scripts to the figures and tables in the [CDB paper](https://arxiv.org/abs/2608.09444).
+The default cache sizes target a single 80 GB H100.
 
 ## General Inference Features
 
 - **Closeness to SGLang**: We keep implementations and parameter names as close as possible to SGLang for easy code entry.
-- **High Performance**: Achieves state-of-the-art throughput and latency with advanced optimizations.
-- **Lightweight & Readable**: A clean, modular, and fully type-annotated codebase that is easy to understand and modify.
 - **Advanced Optimizations**:
   - **Radix Cache**: Reuses KV cache for shared prefixes across requests.
   - **Chunked Prefill**: Reduces peak memory usage for long-context serving.
@@ -82,7 +93,7 @@ Since Loop-SGLang requires Linux-specific dependencies, Windows users should use
    uv pip install -e .
    ```
 
-4. **Access from Windows**: The server will be accessible at `http://localhost:8000` from Windows browsers and applications.
+4. **Access from Windows**: The server will be accessible at `http://localhost:1919` from Windows browsers and applications.
 
 </details>
 
@@ -186,13 +197,11 @@ uv run --extra eval python -m loopsgl.evaluation run --model loopsgl \
 If you find our code helpful, please cite our paper:
 
 ```bibtex
-@misc{schwethelm2026cdb,
-      title={Depth-adaptive Inference of Looped Language Models via Continuous Depth Batching},
-      author={Kristian Schwethelm and Daniel Rueckert and Georgios Kaissis},
-      year={2026},
-      eprint={2608.09444},
-      archivePrefix={arXiv},
-      primaryClass={cs.LG},
-      url={https://arxiv.org/abs/2608.09444},
+@inproceedings{schwethelm2027cdb,
+  title={Depth-adaptive Inference of Looped Language Models via Continuous Depth Batching},
+  author={Kristian Schwethelm and Daniel Rueckert and Georgios Kaissis},
+  booktitle={The Fifteenth International Conference on Learning Representations},
+  year={2027},
+  url={https://openreview.net/forum?id=pluY5EzoJH}
 }
 ```

@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
+import time
 from collections import Counter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -19,7 +21,13 @@ from lm_eval.api.registry import register_model
 from lm_eval.models.utils import Collator, handle_stop_sequences, postprocess_generated_text
 from tqdm import tqdm
 
+from loopsgl.benchmark.utils import (
+    get_warmup_requests,
+    measure_generation,
+    throughput_metrics,
+)
 from loopsgl.core import LoopParams, SamplingParams
+from loopsgl.env import ENV
 
 eval_logger = logging.getLogger(__name__)
 
@@ -42,12 +50,15 @@ class LoopSGLangLM(TemplateLM):
         device: str | None = "cuda",
         think_end_token: str | None = None,
         loop_steps: int | None = None,
+        prefill_loop_steps: int | None = None,
         exit_threshold: float | None = None,
         refill: bool = True,
         min_coda_batch_size: int = 1,
         disable_lookahead_exit: bool = False,
+        cpp_scheduler: str | None = None,
         score_first_token_in_decode: bool = False,
         exit_depth_output: str | None = None,
+        timing_output: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__()
@@ -55,6 +66,17 @@ class LoopSGLangLM(TemplateLM):
         if self._exit_depth_output is not None and self._exit_depth_output.exists():
             raise FileExistsError(f"Exit-depth output already exists: {self._exit_depth_output}")
         self._exit_depth_counts: dict[str, Counter[int]] = {}
+        self._timing_output = Path(timing_output) if timing_output is not None else None
+        if self._timing_output is not None:
+            if self._timing_output.exists():
+                raise FileExistsError(f"Timing output already exists: {self._timing_output}")
+            if self._exit_depth_output is not None and (
+                self._timing_output.resolve() == self._exit_depth_output.resolve()
+            ):
+                raise ValueError("Timing and exit-depth outputs must use different paths.")
+        self._timing_task: str | None = None
+        self._timing_batches: list[dict[str, Any]] = []
+        self._warmup_requests = 0
         if device not in (None, "cuda", "cuda:0"):
             raise ValueError("Use device=cuda and configure tensor parallelism through tp_size.")
         self.batch_size = "auto" if batch_size == "auto" else int(batch_size)
@@ -84,16 +106,26 @@ class LoopSGLangLM(TemplateLM):
         kwargs.setdefault("retraction_mode", "none")
         kwargs.setdefault("disable_radix_cache", True)
         kwargs.setdefault("chunked_prefill_size", -1)
+        # The lm-eval CLI parses negative integers as floats.
+        chunk_size = kwargs["chunked_prefill_size"]
+        if isinstance(chunk_size, float) and chunk_size.is_integer():
+            kwargs["chunked_prefill_size"] = int(chunk_size)
         self._warned_settings: set[str] = set()
         torch_seed = torch.initial_seed()
+        self._warmup_seed = torch_seed
         self.model = Engine(
             pretrained,
             dtype=dtype,
-            loop_params=LoopParams(loop_steps=loop_steps, exit_threshold=exit_threshold),
+            loop_params=LoopParams(
+                loop_steps=loop_steps,
+                exit_threshold=exit_threshold,
+                prefill_loop_steps=prefill_loop_steps,
+            ),
             cdb_config=CDBConfig(
                 refill=refill,
                 min_coda_batch_size=min_coda_batch_size,
                 disable_lookahead_exit=disable_lookahead_exit,
+                cpp_scheduler=cpp_scheduler,
             ),
             **kwargs,
         )
@@ -166,6 +198,8 @@ class LoopSGLangLM(TemplateLM):
         )
 
     def set_cache_hook(self, cache_hook: CacheHook) -> None:
+        if self._timing_output is not None and cache_hook.dbdict is not None:
+            raise ValueError("Generation timing requires running lm-eval without --use_cache.")
         if self._exit_depth_output is not None and cache_hook.dbdict is not None:
             raise ValueError("Exit-depth recording requires running lm-eval without --use_cache.")
         super().set_cache_hook(cache_hook)
@@ -208,6 +242,14 @@ class LoopSGLangLM(TemplateLM):
     def generate_until(self, requests: List[Instance], disable_tqdm: bool = False) -> List[str]:
         if not requests:
             return []
+        if self._timing_output is not None:
+            tasks = {req.task_name for req in requests}
+            if len(tasks) != 1 or not next(iter(tasks)):
+                raise ValueError("Timing requires one named generation task per evaluation.")
+            task = next(iter(tasks))
+            if self._timing_task is not None and task != self._timing_task:
+                raise ValueError("Run separate timed evaluations for different tasks.")
+            self._timing_task = task
         self._warn_generation_config()
         context, all_gen_kwargs = zip(*(req.args for req in requests))
         context_encoding = cast(
@@ -222,6 +264,17 @@ class LoopSGLangLM(TemplateLM):
                 zip(context, context_encoding, all_gen_kwargs, strict=True)
             )
         ]
+        if self._timing_output is not None and not self._warmup_requests:
+            warmup = get_warmup_requests(
+                encoded_requests,
+                num_requests=2 * self.model.server_args.max_running_req,
+                seed=self._warmup_seed,
+            )
+            inputs, params, _ = self._prepare_generation(warmup)
+            self._model_generate(inputs, params)
+            self.model.flush_cache()
+            time.sleep(0.5)
+            self._warmup_requests = len(warmup)
 
         def _collate_gen(request: GenerationRequest) -> Tuple[int, str]:
             return -len(request[0][1]), request[0][0]
@@ -229,7 +282,7 @@ class LoopSGLangLM(TemplateLM):
         re_ords = Collator(encoded_requests, _collate_gen, group_by=None)
         chunks = re_ords.get_batched(n=0 if self.batch_size == "auto" else self.batch_size)
         res = []
-        eos = self.tok_decode([self.eot_token_id])
+        measurements = []
         with tqdm(
             total=len(requests),
             disable=disable_tqdm or self.rank != 0,
@@ -237,34 +290,15 @@ class LoopSGLangLM(TemplateLM):
         ) as pbar:
             for chunk in chunks:
                 context_and_encoding, all_gen_kwargs, chunk_tasks = zip(*chunk)
-                context, context_encoding = zip(*context_and_encoding)
-                context_encoding_truncated = []
-                sampling_params = []
-                stop_sequences = []
-                for tokens, gen_kwargs in zip(context_encoding, all_gen_kwargs):
-                    if not isinstance(gen_kwargs, dict):
-                        raise ValueError("Generation arguments must be a dictionary.")
-                    kwargs = copy.deepcopy(gen_kwargs)
-                    until = handle_stop_sequences(kwargs.pop("until", None), eos=eos)
-                    if any(not isinstance(term, str) for term in until):
-                        raise ValueError("Stop sequences must be strings.")
-                    max_gen_toks = kwargs.pop("max_gen_toks", self.max_gen_toks)
-                    if not isinstance(max_gen_toks, int) or not 0 < max_gen_toks < self.max_length:
-                        raise ValueError("max_gen_toks must be positive and below max_length.")
-                    max_ctx_len = self.max_length - max_gen_toks
-                    context_encoding_truncated.append(
-                        tokens[-max_ctx_len:] or [self.prefix_token_id]
+                context, _ = zip(*context_and_encoding)
+                inputs, sampling_params, stop_sequences = self._prepare_generation(chunk)
+                if self._timing_output is None:
+                    cont = self._model_generate(inputs, sampling_params)
+                else:
+                    cont, metrics = measure_generation(
+                        self.model, inputs, sampling_params, [len(tokens) for tokens in inputs]
                     )
-                    stop_sequences.append(until)
-                    if kwargs.pop("spaces_between_special_tokens", False):
-                        raise ValueError("spaces_between_special_tokens=True is unsupported.")
-                    kwargs = self.modify_gen_kwargs(kwargs)
-                    kwargs["stop"] = until
-                    if collect_depths:
-                        kwargs["return_loop_steps"] = True
-                    sampling_params.append(SamplingParams(max_new_tokens=max_gen_toks, **kwargs))
-
-                cont = self._model_generate(context_encoding_truncated, sampling_params)
+                    measurements.append(metrics)
                 for output, text, gen_kwargs, until, task in zip(
                     cont, context, all_gen_kwargs, stop_sequences, chunk_tasks, strict=True
                 ):
@@ -282,7 +316,77 @@ class LoopSGLangLM(TemplateLM):
                     )
                     pbar.update(1)
         self._write_exit_depth_counts(depth_counts)
+        if self._timing_output is not None:
+            self._write_timing(measurements)
         return re_ords.get_original(res)
+
+    def _prepare_generation(
+        self, requests: list[GenerationRequest]
+    ) -> tuple[list[list[int]], list[SamplingParams], list[list[str]]]:
+        eos = self.tok_decode([self.eot_token_id])
+        inputs, sampling_params, stop_sequences = [], [], []
+        for (_, tokens), gen_kwargs, _ in requests:
+            if not isinstance(gen_kwargs, dict):
+                raise ValueError("Generation arguments must be a dictionary.")
+            kwargs = copy.deepcopy(gen_kwargs)
+            until = handle_stop_sequences(kwargs.pop("until", None), eos=eos)
+            if any(not isinstance(term, str) for term in until):
+                raise ValueError("Stop sequences must be strings.")
+            max_gen_toks = kwargs.pop("max_gen_toks", self.max_gen_toks)
+            if not isinstance(max_gen_toks, int) or not 0 < max_gen_toks < self.max_length:
+                raise ValueError("max_gen_toks must be positive and below max_length.")
+            max_ctx_len = self.max_length - max_gen_toks
+            inputs.append(tokens[-max_ctx_len:] or [self.prefix_token_id])
+            stop_sequences.append(until)
+            if kwargs.pop("spaces_between_special_tokens", False):
+                raise ValueError("spaces_between_special_tokens=True is unsupported.")
+            kwargs = self.modify_gen_kwargs(kwargs)
+            kwargs["stop"] = until
+            if self._exit_depth_output is not None:
+                kwargs["return_loop_steps"] = True
+            sampling_params.append(SamplingParams(max_new_tokens=max_gen_toks, **kwargs))
+        return inputs, sampling_params, stop_sequences
+
+    def _write_timing(self, measurements: list[dict[str, Any]]) -> None:
+        batches = self._timing_batches + measurements
+        total = throughput_metrics(
+            "engine",
+            **{
+                key: sum(batch[key] for batch in batches)
+                for key in (
+                    "successful_requests",
+                    "total_latency",
+                    "total_input_tokens",
+                    "total_output_tokens",
+                    "num_retracted_reqs",
+                )
+            },
+        )
+        config = dataclasses.asdict(self.model.server_args)
+        config = {key: value for key, value in config.items() if not key.startswith("_")}
+        config.pop("nccl_port", None)
+        config["dtype"] = str(self.model.server_args.dtype)
+        config["loop_params"] = self.model.get_server_info()["loop_params"]
+        config["max_seq_len_override"] = self.max_length
+        config["enable_nvtx"] = bool(ENV.ENABLE_NVTX)
+        config["disable_overlap_scheduling"] = bool(ENV.DISABLE_OVERLAP_SCHEDULING)
+        report = {
+            "task": self._timing_task,
+            "config": config,
+            "adapter_config": {
+                "batch_size": self.batch_size,
+                "max_gen_toks": self.max_gen_toks,
+                "add_bos_token": self.add_bos_token,
+                "think_end_token": self.think_end_token,
+                "score_first_token_in_decode": self.score_first_token_in_decode,
+            },
+            "warmup": {"seed": self._warmup_seed, "requests": self._warmup_requests},
+            "batches": batches,
+            "total": total,
+        }
+        assert self._timing_output is not None
+        self._write_report(self._timing_output, report, replace=bool(self._timing_batches))
+        self._timing_batches = batches
 
     def _model_generate(
         self, requests: List[List[int]], sampling_params: List[SamplingParams]
@@ -330,6 +434,8 @@ class LoopSGLangLM(TemplateLM):
 
     def _likelihood_uses_forcing(self) -> bool:
         config = self.model.server_args
+        if config.model_config.prefill_loop_steps != config.model_config.loop_steps:
+            raise ValueError("Likelihood scoring requires equal prefill and decode depths.")
         if config.scheduler == "cdb" and config.loop_params.exit_threshold is None:
             raise ValueError(
                 "Initial likelihood support excludes full-depth CDB; use scheduler='cb'."
@@ -352,6 +458,8 @@ class LoopSGLangLM(TemplateLM):
     def loglikelihood(
         self, requests: List[Instance], disable_tqdm: bool = False
     ) -> List[Tuple[float, bool]]:
+        if self._timing_output is not None:
+            raise ValueError("timing_output supports generation tasks, not likelihood scoring.")
         prepared = []
         for req in requests:
             context, continuation = req.args

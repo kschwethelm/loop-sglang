@@ -70,6 +70,7 @@ class NativeTestManager(TokenizerManager):
             free_req_resources=Mock(),
             prefix_insert_limit=lambda req: None,
             loop_steps=4,
+            prefill_loop_steps=4,
         )
         detokenizer = DetokenizerManager.__new__(DetokenizerManager)
         detokenizer.tokenizer = self.tokenizer

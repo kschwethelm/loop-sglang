@@ -45,6 +45,11 @@ class ModelConfig:
         return 1 if self.loop_params.loop_steps is None else self.loop_params.loop_steps
 
     @property
+    def prefill_loop_steps(self) -> int:
+        steps = self.loop_params.prefill_loop_steps
+        return self.loop_steps if steps is None else steps
+
+    @property
     def is_moe(self) -> bool:
         return "moe" in self.model_type
 
@@ -75,6 +80,9 @@ class ModelConfig:
         rope_scaling = getattr(config, "rope_scaling", None)
         rope_theta = getattr(config, "rope_theta", None) or rope_scaling["rope_theta"]
         params = loop_params or LoopParams()
+        decode_steps = (
+            params.loop_steps if params.loop_steps is not None else getattr(config, "loop_steps", 1)
+        )
 
         return cls(
             num_layers=config.num_hidden_layers,
@@ -104,12 +112,13 @@ class ModelConfig:
             model_type=model_type,
             architectures=architectures,
             loop_params=LoopParams(
-                loop_steps=(
-                    params.loop_steps
-                    if params.loop_steps is not None
-                    else getattr(config, "loop_steps", 1)
-                ),
+                loop_steps=decode_steps,
                 exit_threshold=params.exit_threshold,
+                prefill_loop_steps=(
+                    params.prefill_loop_steps
+                    if params.prefill_loop_steps is not None
+                    else decode_steps
+                ),
             ),
             hf_config=config,
         )

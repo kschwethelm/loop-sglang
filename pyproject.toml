@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loopsgl"
-version = "0.1.0"
-description = "Serving looped language models, built on Mini-SGLang."
+version = "0.1.1"
+description = "Serving looped language models with a runtime that originated in Mini-SGLang and increasingly follows SGLang."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
