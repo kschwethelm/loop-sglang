@@ -86,15 +86,23 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
     )
 
     parser.add_argument(
+        "--prefill-loop-steps",
+        type=int,
+        default=LoopParams.prefill_loop_steps,
+        help="Recurrent steps for prompt processing. Defaults to --loop-steps.",
+    )
+
+    parser.add_argument(
         "--loop-cache-policy",
         choices=["depth_indexed", "shared", "last_exited"],
         default=ServerArgs.loop_cache_policy,
         help="KV cache policy for recurrent core layers of looped models. "
         "Defaults to depth_indexed for CB and last_exited for CDB. "
         "Prelude and coda layers keep one KV cache slot each. "
-        "Depth-indexed gives each loop step its own KV cache slot (only for full-depth CB). "
+        "Depth-indexed gives each loop step its own KV cache slot (only for CB with equal prompt and decode depths). "
         "Shared-cache gives each loop step only one KV cache slot that gets overwritten by each loop step (for CDB and CB). "
-        "Last-exited gives each loop step its own KV cache slot, skipped depths from early-exits free memory and later steps attend to the last exited loop cache (only for CDB).",
+        "Last-exited gives each loop step its own KV cache slot, skipped depths from early exits or shorter prompts free memory and later steps attend to the last exited loop cache "
+        "(for CDB, and for CB with a shorter prompt depth).",
     )
 
     parser.add_argument(
@@ -111,6 +119,19 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         default=CDBConfig.disable_lookahead_exit,
         help="Debugging: disable one-step exit lookahead. This is substantially slower because "
         "the GPU waits for CPU gate evaluation after every loop step.",
+    )
+
+    parser.add_argument(
+        "--cpp-scheduler",
+        nargs="?",
+        choices=["immediate", "lookahead"],
+        const="immediate",
+        default=CDBConfig.cpp_scheduler,
+        help="Schedule loop steps on a C++ thread. By default, it applies each exit before the next "
+        "step; 'lookahead' keeps lookahead exits. Requires one GPU, FlashAttention, refill, an "
+        "exit threshold, and CUDA graphs up to --max-running-requests. Batches requesting "
+        "log-probabilities or forced decoding fall back to the Python scheduler with the same "
+        "exit policy.",
     )
 
     parser.add_argument(
@@ -353,12 +374,15 @@ def _from_cli_args(args: argparse.Namespace, run_shell: bool = False) -> Tuple[S
     attrs.update({"shell_mode", "model_source", "tensor_parallel_size"})
     kwargs = {key: value for key, value in vars(args).items() if key in attrs}
     kwargs["loop_params"] = LoopParams(
-        loop_steps=args.loop_steps, exit_threshold=args.exit_threshold
+        loop_steps=args.loop_steps,
+        exit_threshold=args.exit_threshold,
+        prefill_loop_steps=args.prefill_loop_steps,
     )
     kwargs["cdb_config"] = CDBConfig(
         refill=args.refill,
         min_coda_batch_size=args.min_coda_batch_size,
         disable_lookahead_exit=args.disable_lookahead_exit,
+        cpp_scheduler=args.cpp_scheduler,
     )
 
     # resolve some arguments

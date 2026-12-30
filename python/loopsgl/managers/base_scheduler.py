@@ -87,6 +87,7 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             self.model_runner.page_table,
             disable_radix_cache=config.disable_radix_cache,
             kv_cache=self.model_runner.kv_cache,
+            prefill_loop_steps=config.model_config.prefill_loop_steps,
         )
         self.decode_manager = self._create_decode_manager()
         self.retraction_mode = config.retraction_mode
@@ -134,6 +135,7 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             free_req_resources=self._free_req_resources,
             prefix_insert_limit=self._prefix_insert_limit,
             loop_steps=config.model_config.loop_steps,
+            prefill_loop_steps=config.model_config.prefill_loop_steps,
         )
 
     def is_fully_idle(self) -> bool:
@@ -289,7 +291,9 @@ class BaseScheduler(SchedulerIOMixin, ABC):
         from loopsgl.model_executor.sample import make_device_tensor
 
         self.cache_manager.allocate_paged(
-            batch.reqs, num_running_reqs=self.table_manager.allocated_size
+            batch.reqs,
+            num_running_reqs=self.table_manager.allocated_size,
+            is_prefill=batch.is_prefill,
         )
         batch.prepare(self.model_runner.sampler, prepare_sampling=prepare_sampling)
         forward_batch = batch.get_forward_batch()

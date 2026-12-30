@@ -18,15 +18,16 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class LoopParams:
     loop_steps: int | None = None
+    prefill_loop_steps: int | None = None
     exit_threshold: float | None = None
 
     def __post_init__(self) -> None:
-        if self.loop_steps is not None and (
-            isinstance(self.loop_steps, bool)
-            or not isinstance(self.loop_steps, int)
-            or self.loop_steps <= 0
-        ):
-            raise ValueError("loop_steps must be a positive integer")
+        for name in ("loop_steps", "prefill_loop_steps"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            ):
+                raise ValueError(f"{name} must be a positive integer")
 
 
 @dataclass

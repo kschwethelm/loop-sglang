@@ -442,13 +442,12 @@ class TokenizerManager:
                     result = {
                         "text": reply.text if reply.text is not None else "".join(text),
                         "token_ids": reply.token_ids or [],
+                        "meta_info": {"completion_tokens": reply.completion_tokens},
                     }
                     if return_logprob:
-                        result["meta_info"] = state.logprob_meta_info(reply.completion_tokens)
+                        result["meta_info"].update(state.logprob_meta_info(reply.completion_tokens))
                     if return_loop_steps:
-                        result.setdefault("meta_info", {})[
-                            "decode_token_loop_steps"
-                        ] = decode_depths
+                        result["meta_info"]["decode_token_loop_steps"] = decode_depths
                     return result
             raise RuntimeError("Request ended without a completed response.")
 

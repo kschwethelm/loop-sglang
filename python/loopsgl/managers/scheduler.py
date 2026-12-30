@@ -173,6 +173,10 @@ def create_scheduler(config: SchedulerConfig) -> BaseScheduler:
     """Construct the configured CB or continuous-depth batching scheduler."""
     if config.scheduler == "cb":
         return Scheduler(config)
+    if config.scheduler == "cdb" and config.cdb_config.cpp_scheduler:
+        from loopsgl.managers.cpp_cdb_scheduler import CppCDBScheduler
+
+        return CppCDBScheduler(config)
     if config.scheduler == "cdb":
         from loopsgl.managers.cdb_scheduler import CDBScheduler
 

@@ -21,6 +21,7 @@ class CacheManager:
         page_table: torch.Tensor,
         disable_radix_cache: bool = False,
         kv_cache: BaseKVCachePool | None = None,
+        prefill_loop_steps: int | None = None,
     ) -> None:
         # Page 0 is reserved for padding; each free slot is a page-aligned start.
         device = page_table.device
@@ -35,6 +36,9 @@ class CacheManager:
         self.page_table = page_table
         self.page_size = page_size
         self.version_pool = kv_cache if isinstance(kv_cache, LastExitedKVCache) else None
+        self.prefill_loop_steps = prefill_loop_steps
+        if self.version_pool is not None and prefill_loop_steps is None:
+            self.prefill_loop_steps = self.version_pool.loop_steps
 
     def match_req(self, req: Req) -> MatchResult:
         input_len = req.input_len
@@ -64,16 +68,31 @@ class CacheManager:
             + self.prefix_cache.size_info.evictable_size,
         )
 
+    def get_prefill_available_size(self, reserved_decode: int = 0, watermark: float = 0.0) -> int:
+        """Count prompt capacity after reserving full-depth decoding tokens."""
+        pool = self.version_pool
+        if pool is None or self.prefill_loop_steps == pool.loop_steps:
+            return self.get_available_size(watermark) - reserved_decode
+        # Unequal depths disable prefix reuse, so every available slot is request-free.
+        logical = len(self.free_slots) * self.page_size - reserved_decode
+        physical = pool.available_slots - self._watermark_size(watermark)
+        physical -= reserved_decode * pool.slots_per_token
+        prompt_slots = pool.fixed_groups + self.prefill_loop_steps * pool.core_groups
+        return min(logical, physical // prompt_slots)
+
     def lock(self, handle: BaseCacheHandle) -> None:
         self.prefix_cache.lock_handle(handle, unlock=False)
 
     def unlock(self, handle: BaseCacheHandle) -> None:
         self.prefix_cache.lock_handle(handle, unlock=True)
 
-    def check_capacity(self, needed_pages: int, *, num_running_reqs: int = 0) -> None:
+    def check_capacity(
+        self, needed_pages: int, *, num_running_reqs: int = 0, is_prefill: bool = False
+    ) -> None:
         free_pages = len(self.free_slots)
         evictable_pages = self.prefix_cache.size_info.evictable_size // self.page_size
-        available_pages = self.available_size // self.page_size
+        available = self.get_prefill_available_size() if is_prefill else self.available_size
+        available_pages = available // self.page_size
         if needed_pages > available_pages:
             raise RuntimeError(
                 f"KV cache exhausted: requested {needed_pages} pages, "
@@ -107,7 +126,9 @@ class CacheManager:
         req.kv.reclaimed_versions = 0
         self.unlock(handle)
 
-    def allocate_paged(self, reqs: List[Req], *, num_running_reqs: int = 0) -> None:
+    def allocate_paged(
+        self, reqs: List[Req], *, num_running_reqs: int = 0, is_prefill: bool = False
+    ) -> None:
         needed_pages = 0
         allocation_info: List[Tuple[int, int, int]] = []
         for req in reqs:
@@ -117,11 +138,23 @@ class CacheManager:
                 needed_pages += last_page - first_page
                 allocation_info.append((req.kv.req_pool_idx, first_page, last_page))
         if needed_pages > 0:
+            pool = self.version_pool
+            depth = self.prefill_loop_steps if is_prefill else None
+            physical_slots = None
+            if pool is not None and depth is not None:
+                physical_slots = needed_pages * (pool.fixed_groups + depth * pool.core_groups)
             allocated = self._page_to_token(
-                self._allocate(needed_pages, num_running_reqs=num_running_reqs)
+                self._allocate(
+                    needed_pages, num_running_reqs=num_running_reqs, physical_slots=physical_slots
+                )
             )
-            if self.version_pool is not None:
-                self.version_pool.reserve_versions(allocated)
+            if pool is not None:
+                pool.reserve_versions(allocated, depth)
+                if depth is not None and depth < pool.loop_steps:
+                    for req in reqs:
+                        req.kv.reclaimed_versions += (req.device_len - req.kv.kv_allocated_len) * (
+                            pool.loop_steps - depth
+                        )
             _write_page_table(self.page_table, allocated, allocation_info, self.page_size)
         for req in reqs:
             req.kv.kv_allocated_len = max(
@@ -162,11 +195,14 @@ class CacheManager:
         if insert_limit is not None:
             insert_len = min(insert_len, insert_limit)
             insert_len = insert_len // self.page_size * self.page_size
+        old_handle = req.kv.cache_handle
+        assert old_handle is not None
+        # The history of a recomputed request can match a prefix beyond the limit, which the tree
+        # keeps owning.
+        insert_len = max(insert_len, old_handle.cached_len)
         insert_ids = req.get_token_ids()[:insert_len]
         assert len(insert_ids) == insert_len
         page_indices = self.page_table[req.kv.req_pool_idx, :insert_len]
-        old_handle = req.kv.cache_handle
-        assert old_handle is not None
         cached_len, new_handle = self.prefix_cache.insert_prefix(insert_ids, page_indices)
         # unlock until all operations on handle is done
         self.unlock(old_handle)
@@ -325,24 +361,36 @@ class CacheManager:
             if pool is not None and physical_slots is None
             else physical_slots
         )
-        deficit = max(0, needed_pages - len(self.free_slots))
-        if pool is not None:
-            assert needed_slots is not None
-            deficit = max(
-                deficit, div_ceil(max(0, needed_slots - pool.available_slots), pool.slots_per_token)
-            )
+        deficit = self._deficit(needed_pages, needed_slots)
         if deficit > evictable:
             self.check_capacity(needed_pages, num_running_reqs=num_running_reqs)
             raise RuntimeError("KV cache has insufficient physical KV slots.")
-        if deficit:
-            evicted = self.prefix_cache.evict(deficit * self.page_size)
-            # Eviction must make capacity available to this allocation immediately.
-            CacheManager._free(self, evicted)
+        self._evict(deficit)
         if len(self.free_slots) < needed_pages:
             raise RuntimeError("KV cache eviction did not free enough logical handles.")
         allocated = self.free_slots[:needed_pages]
         self.free_slots = self.free_slots[needed_pages:]
         return allocated
+
+    def _deficit(self, needed_pages: int, needed_slots: int | None = None) -> int:
+        """Count the pages to evict before an allocation."""
+        deficit = max(0, needed_pages - len(self.free_slots))
+        if (pool := self.version_pool) is not None:
+            if needed_slots is None:
+                needed_slots = needed_pages * pool.slots_per_token
+            missing_slots = max(0, needed_slots - pool.available_slots)
+            deficit = max(deficit, div_ceil(missing_slots, pool.slots_per_token))
+        return deficit
+
+    def _evict(self, num_pages: int) -> None:
+        if num_pages:
+            evicted = self.prefix_cache.evict(num_pages * self.page_size)
+            # Eviction must make capacity available to the next allocation immediately.
+            CacheManager._free(self, evicted)
+
+    def make_available(self, num_pages: int) -> None:
+        """Evict prefixes until the given number of available pages is free."""
+        self._evict(self._deficit(num_pages))
 
     def _free(self, indices: torch.Tensor, *, reclaimed_versions: int = 0) -> None:
         if len(indices) > 0:

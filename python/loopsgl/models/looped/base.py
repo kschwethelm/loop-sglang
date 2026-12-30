@@ -28,11 +28,16 @@ class BaseLoopedModel(ABC, BaseOP):
         num_core_layers: int,
         num_prelude_layers: int = 0,
         num_coda_layers: int = 0,
+        prefill_loop_steps: int | None = None,
         exit_threshold: float | None = None,
     ) -> None:
         if loop_steps is None:
             raise ValueError("loop_steps must be a positive integer")
-        self.loop_params = LoopParams(loop_steps=loop_steps, exit_threshold=exit_threshold)
+        self.loop_params = LoopParams(
+            loop_steps=loop_steps,
+            prefill_loop_steps=prefill_loop_steps,
+            exit_threshold=exit_threshold,
+        )
         self.num_prelude_layers = num_prelude_layers
         self.num_core_layers = num_core_layers
         self.num_coda_layers = num_coda_layers
@@ -42,6 +47,11 @@ class BaseLoopedModel(ABC, BaseOP):
     def loop_steps(self) -> int:
         assert self.loop_params.loop_steps is not None
         return self.loop_params.loop_steps
+
+    @property
+    def prefill_loop_steps(self) -> int:
+        steps = self.loop_params.prefill_loop_steps
+        return self.loop_steps if steps is None else steps
 
     @property
     def loop_cache_policy(self) -> Literal["depth_indexed", "shared", "last_exited"]:
@@ -164,7 +174,8 @@ class BaseLoopedModel(ABC, BaseOP):
         This is used by prefill of both CDB and CB, and for CB decoding.
         """
         hidden_states, injection = self.forward_prelude(input_ids)
-        for loop_step in range(self.loop_steps):
+        steps = self.prefill_loop_steps if get_global_ctx().batch.is_prefill else self.loop_steps
+        for loop_step in range(steps):
             hidden_states = self.core_step(hidden_states, loop_step, injection)
         return self.forward_coda(hidden_states)
 
