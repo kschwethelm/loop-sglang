@@ -29,6 +29,8 @@ def _reserve_versions(
 ):
     token = tl.program_id(0)
     handle = tl.load(handles + token)
+    if handle == 0:  # the padding token
+        return
     slots = tl.arange(0, block)
     depth = tl.load(restore_depths + token) if restore else steps
     count = fixed_groups + depth * core_groups
@@ -185,21 +187,25 @@ class LastExitedKVCache(BaseKVCachePool):
                 f"KV pool exhausted: {needed} slots requested, {self.available_slots} available."
             )
         if len(handles):
-            _reserve_versions[(len(handles),)](
-                handles,
-                handles,
-                self.slot_map,
-                self.completed_depth,
-                self._free_slots,
-                self._free_count,
-                False,
-                self.slot_map.shape[1],
-                self.loop_steps,
-                self.fixed_groups,
-                self.core_groups,
-                triton.next_power_of_2(self.slots_per_token),
-            )
+            self.reserve_on_device(handles)
             self.available_slots -= needed
+
+    def reserve_on_device(self, handles: torch.Tensor) -> None:
+        """Reserve all versions of nonzero handles, and leave the accounting to the caller."""
+        _reserve_versions[(len(handles),)](
+            handles,
+            handles,
+            self.slot_map,
+            self.completed_depth,
+            self._free_slots,
+            self._free_count,
+            False,
+            self.slot_map.shape[1],
+            self.loop_steps,
+            self.fixed_groups,
+            self.core_groups,
+            triton.next_power_of_2(self.slots_per_token),
+        )
 
     def alias_versions(
         self, handles: torch.Tensor, depths: torch.Tensor, released_versions: int
@@ -209,22 +215,26 @@ class LastExitedKVCache(BaseKVCachePool):
         ):
             raise ValueError("Invalid exit metadata.")
         if len(handles):
-            _release_versions[(len(handles),)](
-                handles,
-                depths,
-                self.slot_map,
-                self.completed_depth,
-                self._free_slots,
-                self._free_count,
-                self.slot_map.shape[1],
-                self.loop_steps,
-                self.fixed_groups,
-                self.core_groups,
-                True,
-                depths.stride(0),
-                triton.next_power_of_2(self.slots_per_token),
-            )
+            self.alias_on_device(handles, depths)
             self.available_slots += released_versions * self.core_groups
+
+    def alias_on_device(self, handles: torch.Tensor, depths: torch.Tensor) -> None:
+        """Alias skipped depths, and leave the accounting of the released slots to the caller."""
+        _release_versions[(len(handles),)](
+            handles,
+            depths,
+            self.slot_map,
+            self.completed_depth,
+            self._free_slots,
+            self._free_count,
+            self.slot_map.shape[1],
+            self.loop_steps,
+            self.fixed_groups,
+            self.core_groups,
+            True,
+            depths.stride(0),
+            triton.next_power_of_2(self.slots_per_token),
+        )
 
     def free_versions(self, handles: torch.Tensor, released_slots: int) -> None:
         if not 0 <= released_slots <= len(handles) * self.slots_per_token:

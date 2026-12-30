@@ -10,6 +10,7 @@ from loopsgl.layers.logprob_processor import compute_token_logprobs
 from loopsgl.utils import is_sm90_supported, nvtx_annotate
 
 if TYPE_CHECKING:
+    from loopsgl.core import SamplingParams
     from loopsgl.managers.schedule_batch import ScheduleBatch
 
 
@@ -142,17 +143,38 @@ def sample_impl(
     return sampling.top_k_top_p_sampling_from_probs(probs, top_k, top_p)
 
 
+def sample_with_random(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    random: torch.Tensor,
+) -> torch.Tensor:
+    """Sample like sample_impl, with one random integer below 2**31 for each row."""
+    import flashinfer.sampling as sampling
+
+    probs = sampling.softmax(logits, temperatures, enable_pdl=is_sm90_supported())
+    probs = sampling.top_p_renorm_probs(sampling.top_k_renorm_probs(probs, top_k), top_p)
+    # Integer sums are exact, so that the search never returns a token of zero probability.
+    cumulative = (probs * 2**31).long().cumsum(dim=-1)
+    targets = random.long().unsqueeze(-1) * cumulative[:, -1:] // 2**31
+    return torch.searchsorted(cumulative, targets, right=True).squeeze(-1)
+
+
 @dataclass
 class Sampler:
     device: torch.device
     vocab_size: int
 
+    def get_filters(self, params: SamplingParams) -> tuple[float, int, float]:
+        """Return the temperature, top-k, and top-p of a request."""
+        MIN_T = 1e-6
+        temperature = max(0.0 if params.is_greedy else params.temperature, MIN_T)
+        return temperature, params.top_k if params.top_k >= 1 else self.vocab_size, params.top_p
+
     def prepare(self, batch: ScheduleBatch) -> BatchSamplingArgs:
         params = [r.sampling_params for r in batch.reqs]
-        MIN_T = 1e-6
-        ts = [max(0.0 if p.is_greedy else p.temperature, MIN_T) for p in params]
-        top_ks = [p.top_k if p.top_k >= 1 else self.vocab_size for p in params]
-        top_ps = [p.top_p for p in params]
+        ts, top_ks, top_ps = zip(*map(self.get_filters, params))
         temperatures = (
             None
             if all(p.is_greedy for p in params)

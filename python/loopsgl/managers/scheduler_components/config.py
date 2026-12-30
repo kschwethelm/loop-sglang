@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import isfinite
+from typing import Literal
 
 from loopsgl.model_executor import EngineConfig
 
@@ -18,8 +19,15 @@ class CDBConfig:
     refill: bool = True
     min_coda_batch_size: int = 1
     disable_lookahead_exit: bool = False
+    cpp_scheduler: Literal["immediate", "lookahead"] | None = None
 
     def __post_init__(self) -> None:
+        if self.cpp_scheduler not in (None, "immediate", "lookahead"):
+            raise ValueError("cpp_scheduler must be 'immediate' or 'lookahead'.")
+        if self.cpp_scheduler == "lookahead" and self.disable_lookahead_exit:
+            raise ValueError("cpp_scheduler='lookahead' requires lookahead exits.")
+        if self.cpp_scheduler is not None:
+            object.__setattr__(self, "disable_lookahead_exit", self.cpp_scheduler == "immediate")
         if self.min_coda_batch_size < 1:
             raise ValueError("min_coda_batch_size must be positive.")
 
@@ -55,6 +63,8 @@ class SchedulerConfig(EngineConfig):
             raise ValueError(
                 "Early exit requires scheduler='cdb'; use --scheduler cdb or omit --scheduler."
             )
+        if self.scheduler == "cb" and self.cdb_config.cpp_scheduler:
+            raise ValueError("The C++ scheduler requires scheduler='cdb'.")
         if self.scheduler == "cdb" and self.loop_cache_policy not in {"shared", "last_exited"}:
             raise ValueError("CDB requires loop_cache_policy='shared' or 'last_exited'.")
         if self.loop_cache_policy == "last_exited" and self.page_size != 1:

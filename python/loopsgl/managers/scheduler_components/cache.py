@@ -162,11 +162,14 @@ class CacheManager:
         if insert_limit is not None:
             insert_len = min(insert_len, insert_limit)
             insert_len = insert_len // self.page_size * self.page_size
+        old_handle = req.kv.cache_handle
+        assert old_handle is not None
+        # The history of a recomputed request can match a prefix beyond the limit, which the tree
+        # keeps owning.
+        insert_len = max(insert_len, old_handle.cached_len)
         insert_ids = req.get_token_ids()[:insert_len]
         assert len(insert_ids) == insert_len
         page_indices = self.page_table[req.kv.req_pool_idx, :insert_len]
-        old_handle = req.kv.cache_handle
-        assert old_handle is not None
         cached_len, new_handle = self.prefix_cache.insert_prefix(insert_ids, page_indices)
         # unlock until all operations on handle is done
         self.unlock(old_handle)
@@ -325,24 +328,36 @@ class CacheManager:
             if pool is not None and physical_slots is None
             else physical_slots
         )
-        deficit = max(0, needed_pages - len(self.free_slots))
-        if pool is not None:
-            assert needed_slots is not None
-            deficit = max(
-                deficit, div_ceil(max(0, needed_slots - pool.available_slots), pool.slots_per_token)
-            )
+        deficit = self._deficit(needed_pages, needed_slots)
         if deficit > evictable:
             self.check_capacity(needed_pages, num_running_reqs=num_running_reqs)
             raise RuntimeError("KV cache has insufficient physical KV slots.")
-        if deficit:
-            evicted = self.prefix_cache.evict(deficit * self.page_size)
-            # Eviction must make capacity available to this allocation immediately.
-            CacheManager._free(self, evicted)
+        self._evict(deficit)
         if len(self.free_slots) < needed_pages:
             raise RuntimeError("KV cache eviction did not free enough logical handles.")
         allocated = self.free_slots[:needed_pages]
         self.free_slots = self.free_slots[needed_pages:]
         return allocated
+
+    def _deficit(self, needed_pages: int, needed_slots: int | None = None) -> int:
+        """Count the pages to evict before an allocation."""
+        deficit = max(0, needed_pages - len(self.free_slots))
+        if (pool := self.version_pool) is not None:
+            if needed_slots is None:
+                needed_slots = needed_pages * pool.slots_per_token
+            missing_slots = max(0, needed_slots - pool.available_slots)
+            deficit = max(deficit, div_ceil(missing_slots, pool.slots_per_token))
+        return deficit
+
+    def _evict(self, num_pages: int) -> None:
+        if num_pages:
+            evicted = self.prefix_cache.evict(num_pages * self.page_size)
+            # Eviction must make capacity available to the next allocation immediately.
+            CacheManager._free(self, evicted)
+
+    def make_available(self, num_pages: int) -> None:
+        """Evict prefixes until the given number of available pages is free."""
+        self._evict(self._deficit(num_pages))
 
     def _free(self, indices: torch.Tensor, *, reclaimed_versions: int = 0) -> None:
         if len(indices) > 0:

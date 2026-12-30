@@ -4,18 +4,36 @@
 [![Project Page](https://img.shields.io/badge/Project-Page-blue.svg)](https://kschwethelm.github.io/continuous-depth-batching/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Loop-SGLang is a lightweight inference framework for looped language models built on [Mini-SGLang](https://github.com/sgl-project/mini-sglang) and [SGLang](https://github.com/sgl-project/sglang).
-It includes several features missing in standard inference frameworks, like efficient per-token early-exits via [Continuous Depth Batching](https://arxiv.org/abs/2608.09444) and looped KV cache sharing policies.
+Loop-SGLang is a research inference framework for studying efficient serving of looped language models.
+It builds on [Mini-SGLang](https://github.com/sgl-project/mini-sglang) and closely follows [SGLang](https://github.com/sgl-project/sglang)’s runtime architecture to enable evaluation under realistic serving conditions.
+Its primary focus is recurrent computation, adaptive depth, scheduling and KV cache management.
+The framework is under active development and is intended for research and experimentation.
+
+Loop-SGLang introduces the first efficient method for serving depth-adaptive looped language models via [Continuous Depth Batching (CDB)](https://arxiv.org/abs/2608.09444).
+CDB forms new batches between loop steps, allowing individual tokens to exit at different depths.
 
 ## Features for Looped Models
 
-- **Efficient scheduling**: Full-depth CB and depth-adaptive CDB schedulers.
+- **Efficient scheduling**: Full-depth CB and depth-adaptive CDB schedulers, including an optional C++ scheduler for CDB.
 - **Supported looped models**: All four [Ouro](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference) versions and [Huginn](https://huggingface.co/KristianS7/huginn-0125).
   Use our model forks for compatibility with Loop-SGLang: [forks on HF](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference).
 - **Looped KV caches**: Depth-indexed, last-exited, and fully shared looped KV policies.
 - **Downstream task evaluation**: [lm-eval](https://github.com/eleutherai/lm-evaluation-harness) integration, including continuation likelihood with forced decoding needed for evaluating early exits and shared KV caches.
 - **Runtime benchmarking**:  via `loopsgl.benchmark`.
-- **CDB paper reproduction**: Scripts in `shells` folder reproduce the results of [Continuous Depth Batching paper](https://arxiv.org/abs/2608.09444).
+
+## Reproducing the Paper
+
+The [experiment guide](experiments/README.md) maps the scripts to the figures and tables in the [CDB paper](https://arxiv.org/abs/2608.09444).
+The default cache sizes target a single 80 GB H100.
+After installation, set `DATA_ROOT` to the directory containing the [workload source files](experiments/workloads/record_workload.sh).
+Record the workload before running a throughput or serving sweep.
+
+```bash
+MODEL=ouro DATASET=sharegpt bash experiments/workloads/record_workload.sh
+MODEL=ouro DATASET=sharegpt bash experiments/throughput_exit-sweep.sh
+```
+
+The [original preprint implementation](https://github.com/kschwethelm/continuous-depth-batching/tree/preprint-v2-code) remains available separately.
 
 ## General Inference Features
 
@@ -82,7 +100,7 @@ Since Loop-SGLang requires Linux-specific dependencies, Windows users should use
    uv pip install -e .
    ```
 
-4. **Access from Windows**: The server will be accessible at `http://localhost:8000` from Windows browsers and applications.
+4. **Access from Windows**: The server will be accessible at `http://localhost:1919` from Windows browsers and applications.
 
 </details>
 

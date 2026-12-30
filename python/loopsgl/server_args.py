@@ -114,6 +114,18 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
     )
 
     parser.add_argument(
+        "--cpp-scheduler",
+        nargs="?",
+        choices=["immediate", "lookahead"],
+        const="immediate",
+        default=CDBConfig.cpp_scheduler,
+        help="Schedule loop steps on a C++ thread. By default, it applies each exit before the next "
+        "step; 'lookahead' keeps lookahead exits. Requires one GPU, FlashAttention, refill, an "
+        "exit threshold, and CUDA graphs up to --max-running-requests. Batches with "
+        "log-probabilities or forced decoding use the Python scheduler with the same exits.",
+    )
+
+    parser.add_argument(
         "--refill",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -359,6 +371,7 @@ def _from_cli_args(args: argparse.Namespace, run_shell: bool = False) -> Tuple[S
         refill=args.refill,
         min_coda_batch_size=args.min_coda_batch_size,
         disable_lookahead_exit=args.disable_lookahead_exit,
+        cpp_scheduler=args.cpp_scheduler,
     )
 
     # resolve some arguments
