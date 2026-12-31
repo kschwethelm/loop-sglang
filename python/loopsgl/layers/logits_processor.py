@@ -13,7 +13,7 @@ from .logprob_processor import compute_token_logprobs
 
 if TYPE_CHECKING:
     from loopsgl.core import ForwardBatch
-    from loopsgl.layers.embedding import ParallelLMHead
+    from loopsgl.layers.vocab_parallel_embedding import ParallelLMHead
 
 
 @dataclass(frozen=True)

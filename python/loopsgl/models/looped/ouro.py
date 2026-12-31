@@ -1,32 +1,134 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, Literal, Tuple
+from typing import TYPE_CHECKING, Literal, Optional, Tuple
 
 import torch
+from loopsgl.configs import OuroConfig
+from loopsgl.core import get_global_ctx
 from loopsgl.kernel.exit_gates import ouro_exit_gate
-from loopsgl.layers import (
-    BaseOP,
-    LinearReplicated,
-    OPList,
-    ParallelLMHead,
-    RMSNorm,
-    RMSNormFused,
-    VocabParallelEmbedding,
-)
-from loopsgl.utils import nvtx_annotate
+from loopsgl.layers import AttentionLayer, RMSNorm, RMSNormFused, get_rope
+from loopsgl.layers.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
+from loopsgl.layers.quantization import QuantizationConfig
+from loopsgl.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from loopsgl.runtime_context import get_parallel
+from loopsgl.utils import add_prefix, nvtx_annotate
+from torch import nn
 
-from ..utils import GatedMLP, RopeAttn
+from ..qwen2 import Qwen2MLP
+from ..utils import build_lm_head
 from .base import BaseLoopedForCausalLM, BaseLoopedModel
 from .exit_gates import cumulative_exit_probability
 
 if TYPE_CHECKING:
-    from ..config import ModelConfig
+    from ..config import ModelConfig, RotaryConfig
 
 
-class OuroDecoderLayer(BaseOP):
-    def __init__(self, config: ModelConfig, layer_id: int) -> None:
-        self.self_attn = RopeAttn(config, layer_id)
-        self.mlp = GatedMLP(config)
+class OuroAttention(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        rotary_config: RotaryConfig,
+        head_dim: Optional[int] = None,
+        layer_id: int = 0,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        tp_size = get_parallel().tp_size
+        self.total_num_heads = num_heads
+        assert self.total_num_heads % tp_size == 0
+        self.num_heads = self.total_num_heads // tp_size
+        self.total_num_kv_heads = num_kv_heads
+        if self.total_num_kv_heads >= tp_size:
+            assert self.total_num_kv_heads % tp_size == 0
+        else:
+            assert tp_size % self.total_num_kv_heads == 0
+        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+        self.head_dim = head_dim if head_dim is not None else hidden_size // self.total_num_heads
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
+
+        self.qkv_proj = QKVParallelLinear(
+            hidden_size,
+            self.head_dim,
+            self.total_num_heads,
+            self.total_num_kv_heads,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("qkv_proj", prefix),
+        )
+        self.o_proj = RowParallelLinear(
+            self.total_num_heads * self.head_dim,
+            hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("o_proj", prefix),
+        )
+
+        scaling = rotary_config.scaling
+        self.rotary_emb = get_rope(
+            self.head_dim,
+            rotary_dim=rotary_config.rotary_dim,
+            max_position=rotary_config.max_position,
+            base=rotary_config.base,
+            rope_scaling=tuple(scaling.items()) if scaling else None,
+            is_neox_style=rotary_config.is_neox_style,
+        )
+        self.attn = AttentionLayer(
+            layer_id=layer_id,
+            num_qo_heads=self.total_num_heads,
+            num_kv_heads=self.total_num_kv_heads,
+            head_dim=self.head_dim,
+        )
+
+    @nvtx_annotate("MHA")
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        cache_layer_id: int | None = None,
+        core_metadata_depth: int | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        qkv, _ = self.qkv_proj.forward(hidden_states)
+        del hidden_states
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q, k = self.rotary_emb.forward(get_global_ctx().batch.positions, q, k)
+        attn_output = self.attn.forward(
+            q, k, v, cache_layer_id=cache_layer_id, core_metadata_depth=core_metadata_depth
+        )
+        output, _ = self.o_proj.forward(attn_output)
+        return output
+
+
+class OuroDecoderLayer(nn.Module):
+    def __init__(
+        self,
+        config: ModelConfig,
+        layer_id: int,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        self.self_attn = OuroAttention(
+            hidden_size=config.hidden_size,
+            num_heads=config.num_qo_heads,
+            num_kv_heads=config.num_kv_heads,
+            rotary_config=config.rotary_config,
+            head_dim=config.head_dim,
+            layer_id=layer_id,
+            quant_config=quant_config,
+            prefix=add_prefix("self_attn", prefix),
+        )
+        self.mlp = Qwen2MLP(
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            hidden_act=config.hidden_act,
+            quant_config=quant_config,
+            prefix=add_prefix("mlp", prefix),
+        )
         self.input_layernorm = RMSNormFused(config.hidden_size, eps=config.rms_norm_eps)
         self.input_layernorm_2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNormFused(config.hidden_size, eps=config.rms_norm_eps)
@@ -57,7 +159,15 @@ class OuroDecoderLayer(BaseOP):
 class OuroModel(BaseLoopedModel):
     prelude_is_stateless = True
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ) -> None:
+        hf_config = config.hf_config
+        if not isinstance(hf_config, OuroConfig):
+            raise TypeError(f"OuroModel requires an OuroConfig, got {type(hf_config).__name__}")
         super().__init__(
             loop_steps=config.loop_steps,
             prefill_loop_steps=config.prefill_loop_steps,
@@ -67,61 +177,52 @@ class OuroModel(BaseLoopedModel):
         threshold = self.loop_params.exit_threshold
         if threshold is not None and not 0 < threshold <= 1:
             raise ValueError("Ouro exit_threshold must be in (0, 1]")
-        self._exit_gate_type = getattr(config.hf_config, "exit_gate_type", "early_exit")
-        if self._exit_gate_type not in ("early_exit", "lookahead", "preloop"):
-            raise ValueError("Ouro exit_gate_type must be 'early_exit', 'lookahead', or 'preloop'")
+        self._exit_gate_type = hf_config.exit_gate_type
         preloop = self._exit_gate_type == "preloop"
         minimum = 2 if preloop else 1
-        self.min_loop_steps = getattr(config.hf_config, "min_loop_steps", minimum)
-        if (
-            isinstance(self.min_loop_steps, bool)
-            or not isinstance(self.min_loop_steps, int)
-            or not minimum <= self.min_loop_steps <= self.loop_steps
-        ):
+        self.min_loop_steps = (
+            minimum if hf_config.min_loop_steps is None else hf_config.min_loop_steps
+        )
+        if not minimum <= self.min_loop_steps <= self.loop_steps:
             raise ValueError(f"Ouro min_loop_steps must be an integer in [{minimum}, loop_steps]")
         self.embed_tokens = VocabParallelEmbedding(
-            num_embeddings=config.vocab_size,
-            embedding_dim=config.hidden_size,
+            config.vocab_size,
+            config.hidden_size,
+            quant_config=quant_config,
+            prefix=add_prefix("embed_tokens", prefix),
         )
-        self.layers = OPList(
-            [OuroDecoderLayer(config, layer_id) for layer_id in range(config.num_layers)]
+        self.layers = nn.ModuleList(
+            [
+                OuroDecoderLayer(
+                    config,
+                    layer_id,
+                    quant_config=quant_config,
+                    prefix=add_prefix(f"layers.{layer_id}", prefix),
+                )
+                for layer_id in range(config.num_layers)
+            ]
         )
-        self.norm = RMSNormFused(
-            size=config.hidden_size,
-            eps=config.rms_norm_eps,
+        self.norm = RMSNormFused(config.hidden_size, eps=config.rms_norm_eps)
+        self.early_exit_gate = ReplicatedLinear(
+            config.hidden_size,
+            1,
+            bias=True,
+            quant_config=None,
+            prefix=add_prefix("early_exit_gate", prefix),
         )
-        self.early_exit_gate = LinearReplicated(config.hidden_size, 1, has_bias=True)
         if preloop:
-            assert config.hf_config is not None
-            preloop_gate_width = config.hf_config.total_ut_steps
+            preloop_gate_width = hf_config.total_ut_steps
             if self.loop_steps > preloop_gate_width:
                 raise ValueError(
                     f"Ouro preloop supports at most {preloop_gate_width} recurrent steps"
                 )
-            self.preloop_exit_gate = LinearReplicated(
-                config.hidden_size, preloop_gate_width, has_bias=True
+            self.preloop_exit_gate = ReplicatedLinear(
+                config.hidden_size,
+                preloop_gate_width,
+                bias=True,
+                quant_config=None,
+                prefix=add_prefix("preloop_exit_gate", prefix),
             )
-
-    def load_state_dict(
-        self,
-        state_dict: Dict[str, torch.Tensor],
-        *,
-        prefix: str = "",
-        _internal: bool = False,
-    ) -> None:
-        """Load the selected gate alongside the model weights."""
-        early_prefix = f"{prefix}.early_exit_gate" if prefix else "early_exit_gate"
-        lookahead_prefix = f"{prefix}.lookahead_exit_gate" if prefix else "lookahead_exit_gate"
-        preloop_prefix = f"{prefix}.preloop_exit_gate" if prefix else "preloop_exit_gate"
-        for parameter in ("weight", "bias"):
-            lookahead_key = f"{lookahead_prefix}.{parameter}"
-            if self._exit_gate_type == "lookahead":
-                state_dict[f"{early_prefix}.{parameter}"] = state_dict.pop(lookahead_key)
-            else:
-                state_dict.pop(lookahead_key, None)
-            if self._exit_gate_type != "preloop":
-                state_dict.pop(f"{preloop_prefix}.{parameter}", None)
-        super().load_state_dict(state_dict, prefix=prefix, _internal=_internal)
 
     def cdb_state_spec(self) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
         """Describe shapes and dtypes of per-token states retained between CDB execution stages."""
@@ -135,7 +236,10 @@ class OuroModel(BaseLoopedModel):
     def get_fused_prelude_embedding(self) -> torch.Tensor | None:
         if self._exit_gate_type == "preloop":
             return None
-        return self.embed_tokens.weight if self.embed_tokens.tp_size == 1 else None
+        if self.embed_tokens.tp_size != 1:
+            return None
+        # Padded rows must not win the fused argmax.
+        return self.embed_tokens.weight[: self.embed_tokens.num_embeddings]
 
     def forward_prelude(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         return self.embed_tokens.forward(input_ids), None
@@ -148,7 +252,7 @@ class OuroModel(BaseLoopedModel):
     ) -> torch.Tensor:
         x = hidden_states
         residual: torch.Tensor | None = None
-        for layer_id, layer in enumerate(self.layers.op_list):
+        for layer_id, layer in enumerate(self.layers):
             x, residual = layer.forward(
                 x,
                 residual,
@@ -164,7 +268,7 @@ class OuroModel(BaseLoopedModel):
         if self._exit_gate_type == "preloop":
             threshold = self.loop_params.exit_threshold
             assert threshold is not None
-            logits = self.preloop_exit_gate.forward(hidden_states).float()
+            logits = self.preloop_exit_gate.forward(hidden_states)[0].float()
             cdf = logits.softmax(dim=-1).cumsum(dim=-1)
             depths = (cdf < threshold).sum(dim=-1) + 1
             return depths.clamp(self.min_loop_steps, self.loop_steps).float()
@@ -180,7 +284,7 @@ class OuroModel(BaseLoopedModel):
         if self._exit_gate_type == "preloop":
             # CDB consumes the signal one step later in its default mode.
             return loop_step + 2 >= exit_state, exit_state
-        logits = self.early_exit_gate.forward(hidden_states).squeeze(-1)
+        logits = self.early_exit_gate.forward(hidden_states)[0].squeeze(-1)
         if logits.is_cuda:
             # use efficient kernel if not on CPU
             return ouro_exit_gate(
@@ -203,14 +307,35 @@ class OuroModel(BaseLoopedModel):
 
 
 class OuroForCausalLM(BaseLoopedForCausalLM):
-    def __init__(self, config: ModelConfig) -> None:
-        self.model = OuroModel(config)
-        self.lm_head = ParallelLMHead(
-            num_embeddings=config.vocab_size,
-            embedding_dim=config.hidden_size,
-            tie_word_embeddings=config.tie_word_embeddings,
-            tied_embedding=self.model.embed_tokens if config.tie_word_embeddings else None,
-        )
+    def __init__(
+        self,
+        config: ModelConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.quant_config = quant_config
+        self.model = OuroModel(config, quant_config, prefix=add_prefix("model", prefix))
+        self.lm_head = build_lm_head(config, self.model.embed_tokens, quant_config, prefix)
+
+    def map_weight_name(self, name: str) -> str | None:
+        """Load the configured exit gate into early_exit_gate and skip the other gates.
+
+        Each checkpoint carries early_exit_gate, lookahead_exit_gate and preloop_exit_gate.
+        With the lookahead gate, the original early_exit_gate tensors are skipped, so file order
+        cannot decide which tensor wins.
+        """
+        gate_type = self.model._exit_gate_type
+        if name.startswith("model.early_exit_gate."):
+            return None if gate_type == "lookahead" else name
+        if name.startswith("model.lookahead_exit_gate."):
+            if gate_type != "lookahead":
+                return None
+            return name.replace("lookahead_exit_gate", "early_exit_gate", 1)
+        if name.startswith("model.preloop_exit_gate."):
+            return name if gate_type == "preloop" else None
+        return name
 
 
 __all__ = ["OuroForCausalLM"]

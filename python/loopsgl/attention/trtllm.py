@@ -49,7 +49,14 @@ class TensorRTLLMBackend(BaseAttnBackend):
         )
 
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: ForwardBatch
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer_id: int,
+        batch: ForwardBatch,
+        *,
+        sliding_window_size: int = -1,
     ) -> torch.Tensor:
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
         from flashinfer.prefill import trtllm_batch_context_with_kv_cache
@@ -74,6 +81,7 @@ class TensorRTLLMBackend(BaseAttnBackend):
                 cum_seq_lens_kv=metadata.cu_seqlens_k,
                 kv_layout="NHD",
                 batch_size=batch.size,
+                window_left=sliding_window_size,
                 out_dtype=q.dtype,
             )
         else:
@@ -87,6 +95,7 @@ class TensorRTLLMBackend(BaseAttnBackend):
                 bmm1_scale=self.scale,
                 bmm2_scale=1.0,
                 kv_layout="NHD",
+                window_left=sliding_window_size,
                 out_dtype=q.dtype,
             )
 

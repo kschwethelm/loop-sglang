@@ -27,7 +27,9 @@ def config(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         page_size=1,
         dtype=torch.bfloat16,
         tp_info=SimpleNamespace(rank=0, size=1),
-        model_config=SimpleNamespace(head_dim=128, num_qo_heads=2, num_kv_heads=2),
+        model_config=SimpleNamespace(
+            head_dim=128, num_qo_heads=2, num_kv_heads=2, sliding_window_size=-1
+        ),
     )
 
 
@@ -53,6 +55,28 @@ def test_auto_attention_backend(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     config.model_config.head_dim = head_dim
     assert selector.select_attention_backend(config) == expected
+
+
+@pytest.mark.parametrize(("capability", "supported"), [((8, 0), True), ((8, 9), False)])
+def test_flash_attention_sliding_window_support(
+    config: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capability: tuple[int, int],
+    supported: bool,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    config.attention_backend = "fa"
+    config.model_config.head_dim = 256
+    config.model_config.sliding_window_size = 1023
+    if supported:
+        assert selector.select_attention_backend(config) == ("fa", 1)
+    else:
+        with pytest.raises(ValueError, match="sliding windows on SM86/SM89"):
+            selector.select_attention_backend(config)
+        config.attention_backend = "auto"
+        config.loop_cache_policy = "last_exited"
+        with pytest.raises(ValueError, match="--loop-cache-policy shared with the fi backend"):
+            selector.select_attention_backend(config)
 
 
 def test_missing_attention_backend_falls_back(

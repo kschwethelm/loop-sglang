@@ -19,6 +19,7 @@ def create_flashinfer_kv_indices_triton(
     kv_indptr,
     kv_indices_ptr,
     req_to_token_ptr_stride,
+    kv_start_idx_ptr,
 ):
     """Gather token-granular KV locations into FlashInfer's flat CSR indices."""
     BLOCK_SIZE: tl.constexpr = 512
@@ -26,11 +27,14 @@ def create_flashinfer_kv_indices_triton(
     req_pool_index = tl.load(req_pool_indices_ptr + pid).to(tl.int64)
     kv_indices_offset = tl.load(kv_indptr + pid)
     kv_len = tl.load(page_kernel_lens_ptr + pid).to(tl.int32)
+    start = 0
+    if kv_start_idx_ptr is not None:
+        start = tl.load(kv_start_idx_ptr + pid).to(tl.int64)
     for i in range(tl.cdiv(kv_len, BLOCK_SIZE)):
         offset = tl.arange(0, BLOCK_SIZE).to(tl.int64) + i * BLOCK_SIZE
         mask = offset < kv_len
         data = tl.load(
-            req_to_token_ptr + req_pool_index * req_to_token_ptr_stride + offset,
+            req_to_token_ptr + req_pool_index * req_to_token_ptr_stride + start + offset,
             mask=mask,
         )
         tl.store(kv_indices_ptr + kv_indices_offset + offset, data, mask=mask)
@@ -42,8 +46,12 @@ def create_flashinfer_kv_indices(
     seq_lens: torch.Tensor,
     kv_indptr: torch.Tensor,
     kv_indices: torch.Tensor,
+    kv_start_idx: torch.Tensor | None = None,
 ) -> None:
-    """Fill an existing indices buffer without Python row slicing or concatenation."""
+    """Fill an existing indices buffer without Python row slicing or concatenation.
+
+    Each request contributes seq_lens tokens, beginning at kv_start_idx or at its first token.
+    """
     assert req_to_token.stride(1) == 1
     create_flashinfer_kv_indices_triton[(req_pool_indices.numel(),)](
         req_to_token,
@@ -52,6 +60,7 @@ def create_flashinfer_kv_indices(
         kv_indptr,
         kv_indices,
         req_to_token.stride(0),
+        kv_start_idx,
     )
 
 

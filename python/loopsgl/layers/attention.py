@@ -1,20 +1,12 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
+from torch import nn
 
 from loopsgl.core import get_global_ctx
 from loopsgl.distributed import get_tp_info
 from loopsgl.utils import div_even
 from loopsgl.utils.breakable_graph import eager_on_graph, is_prefill_graph_warmup
-
-from .base import StateLessOP
-from .rotary import get_rope
-
-if TYPE_CHECKING:
-    from loopsgl.layers import RMSNorm
-    from loopsgl.models import RotaryConfig
 
 
 @eager_on_graph()
@@ -25,6 +17,7 @@ def _prefill_attention(
     out: torch.Tensor,
     layer_id: int,
     core_metadata_depth: int | torch.Tensor | None = None,
+    sliding_window_size: int = -1,
 ) -> None:
     """Write attention over real query rows into a stable token-bucket output.
 
@@ -39,22 +32,30 @@ def _prefill_attention(
     assert count is not None
     if core_metadata_depth is not None:
         ctx.attn_backend.prepare_core_metadata(batch, core_metadata_depth)
-    result = ctx.attn_backend.forward(q[:count], k[:count], v[:count], layer_id, batch)
+    result = ctx.attn_backend.forward(
+        q[:count], k[:count], v[:count], layer_id, batch, sliding_window_size=sliding_window_size
+    )
     out[:count].copy_(result)
     out[count:].zero_()
 
 
-class AttentionLayer(StateLessOP):
+class AttentionLayer(nn.Module):
+    """Store K/V and attend over the cache, as SGLang's RadixAttention.
+
+    The model should apply any query/key normalization and rotary embedding before calling it.
+    Head counts are global; the layer divides them by the tensor-parallel size, where SGLang's
+    RadixAttention takes per-rank counts.
+    """
+
     def __init__(
         self,
         layer_id: int,
         num_qo_heads: int,
         num_kv_heads: int,
         head_dim: int,
-        rotary_config: RotaryConfig,
-        q_norm: RMSNorm | None = None,
-        k_norm: RMSNorm | None = None,
-    ):
+        sliding_window_size: int = -1,
+    ) -> None:
+        super().__init__()
         assert num_qo_heads % num_kv_heads == 0
         self.layer_id = layer_id
         self.head_dim = head_dim
@@ -63,38 +64,28 @@ class AttentionLayer(StateLessOP):
         self.num_kv_heads = div_even(num_kv_heads, tp_size, allow_replicate=True)
         self.qo_attn_dim = self.num_qo_heads * head_dim
         self.kv_attn_dim = self.num_kv_heads * head_dim
-        self.rotary = get_rope(
-            head_dim=head_dim,
-            rotary_dim=rotary_config.rotary_dim,
-            max_position=rotary_config.max_position,
-            base=rotary_config.base,
-            rope_scaling=tuple(rotary_config.scaling.items()) if rotary_config.scaling else None,
-            is_neox_style=rotary_config.is_neox_style,
-        )
-        self.q_norm = q_norm
-        self.k_norm = k_norm
+        self.sliding_window_size = sliding_window_size
 
     def forward(
         self,
-        qkv: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
         *,
         cache_layer_id: int | None = None,
         core_metadata_depth: int | torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Attend with one row per token and all local heads flattened in each row."""
         ctx = get_global_ctx()
-        q, k, v = qkv.split([self.qo_attn_dim, self.kv_attn_dim, self.kv_attn_dim], dim=-1)
-        if self.q_norm is not None:
-            self.q_norm.forward_inplace(q.view(-1, self.num_qo_heads, self.head_dim))
-        if self.k_norm is not None:
-            self.k_norm.forward_inplace(k.view(-1, self.num_kv_heads, self.head_dim))
-        q, k = self.rotary.forward(ctx.batch.positions, q, k)
         q = q.view(-1, self.num_qo_heads, self.head_dim)
         layer_id = self.layer_id if cache_layer_id is None else cache_layer_id
         if ctx.batch.prefill_num_tokens is not None:
             o = torch.empty_like(q)
-            _prefill_attention(q, k, v, o, layer_id, core_metadata_depth)
+            _prefill_attention(q, k, v, o, layer_id, core_metadata_depth, self.sliding_window_size)
         else:
             if core_metadata_depth is not None:
                 ctx.attn_backend.prepare_core_metadata(ctx.batch, core_metadata_depth)
-            o = ctx.attn_backend.forward(q, k, v, layer_id, ctx.batch)
+            o = ctx.attn_backend.forward(
+                q, k, v, layer_id, ctx.batch, sliding_window_size=self.sliding_window_size
+            )
         return o.view(-1, self.qo_attn_dim)

@@ -40,7 +40,8 @@ from loopsgl.managers.scheduler_components.prefill import PrefillManager
 from loopsgl.managers.scheduler_components.retraction import RetractionManager
 from loopsgl.managers.scheduler_components.table import TableManager
 from loopsgl.model_executor.cuda_event_timer import CudaEventTimer
-from loopsgl.utils import init_logger, load_eos_token_ids, load_tokenizer
+from loopsgl.utils import init_logger
+from loopsgl.utils.hf_transformers import get_tokenizer, load_eos_token_ids
 
 if TYPE_CHECKING:
     from loopsgl.model_executor import BatchSamplingArgs, ModelRunner
@@ -116,7 +117,7 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             min_free_slots_delay=config.min_free_slots_delay,
         )
         # some alias for easy access
-        self.tokenizer = load_tokenizer(config.model_path)
+        self.tokenizer = get_tokenizer(config.model_path)
         self.eos_token_ids = load_eos_token_ids(
             config.model_path, self.tokenizer, hf_config=config.hf_config
         )

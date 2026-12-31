@@ -42,7 +42,8 @@ from loopsgl.benchmark.utils import (
     replay_mean_decode_depth,
 )
 from loopsgl.core import SamplingParams
-from loopsgl.utils import load_tokenizer, set_ulimit
+from loopsgl.utils import set_ulimit
+from loopsgl.utils.hf_transformers import get_tokenizer
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -414,7 +415,7 @@ async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
         await wait_for_server(base_url, args.ready_check_timeout_sec)
     server_info = await get_server_info(base_url)
     args.model = args.model or server_info["model_path"]
-    tokenizer = load_tokenizer(args.model)
+    tokenizer = get_tokenizer(args.model)
     random.seed(args.seed)
     np.random.seed(args.seed)
     args.sharegpt_context_len = min(

@@ -15,13 +15,8 @@ from loopsgl.managers.io_struct import (
     TokenIDOutput,
     TokenIDOutputWithDepth,
 )
-from loopsgl.utils import (
-    ZmqPullQueue,
-    ZmqPushQueue,
-    cached_load_hf_config,
-    load_eos_token_ids,
-    load_tokenizer,
-)
+from loopsgl.utils import ZmqPullQueue, ZmqPushQueue
+from loopsgl.utils.hf_transformers import get_config, get_tokenizer, load_eos_token_ids
 
 if TYPE_CHECKING:
     from loopsgl.server_args import ServerArgs
@@ -111,8 +106,8 @@ class DetokenizerManager:
 
     def __init__(self, server_args: ServerArgs) -> None:
         self.decode_map: Dict[int, DecodeStatus] = {}
-        self.tokenizer = load_tokenizer(server_args.model_path)
-        hf_config = cached_load_hf_config(server_args.model_path, server_args.model_override_args)
+        self.tokenizer = get_tokenizer(server_args.model_path)
+        hf_config = get_config(server_args.model_path, server_args.model_override_args)
         self.eos_token_ids = load_eos_token_ids(
             server_args.model_path, self.tokenizer, hf_config=hf_config
         )

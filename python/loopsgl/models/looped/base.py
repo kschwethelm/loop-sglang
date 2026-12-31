@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Iterable, Literal, Set, Tuple
 
 from loopsgl.core import LoopParams, get_global_ctx
 from loopsgl.distributed import try_get_tp_info
-from loopsgl.layers import BaseOP
+from loopsgl.model_loader.weight_utils import default_weight_loader
 from loopsgl.utils import init_logger
+from torch import nn
 
 from ..base import BaseLLMModel
 
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class BaseLoopedModel(ABC, BaseOP):
+class BaseLoopedModel(ABC, nn.Module):
     # Stateless preludes are deterministic and row-local, with no persistent request-state access.
     prelude_is_stateless: bool = False
 
@@ -31,6 +32,7 @@ class BaseLoopedModel(ABC, BaseOP):
         prefill_loop_steps: int | None = None,
         exit_threshold: float | None = None,
     ) -> None:
+        super().__init__()
         if loop_steps is None:
             raise ValueError("loop_steps must be a positive integer")
         self.loop_params = LoopParams(
@@ -190,3 +192,51 @@ class BaseLoopedForCausalLM(BaseLLMModel):
     def forward_coda(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Run the transformer coda and return vocabulary logits."""
         return self.lm_head.forward(self.model.forward_coda(hidden_states))
+
+    def map_weight_name(self, name: str) -> str | None:
+        """Return the runtime name for a checkpoint tensor, or None to skip it."""
+        return name
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> Set[str]:
+        """Load checkpoint tensors in the loop of SGLang's Qwen3ForCausalLM.load_weights.
+
+        Loops: map_weight_name renames or skips model-specific tensors first, and the model's
+        post_load_weights runs last.
+        """
+        stacked_params_mapping = [
+            # (param_name, shard_name, shard_id)
+            ("qkv_proj", "q_proj", "q"),
+            ("qkv_proj", "k_proj", "k"),
+            ("qkv_proj", "v_proj", "v"),
+            ("gate_up_proj", "gate_proj", 0),
+            ("gate_up_proj", "up_proj", 1),
+        ]
+
+        params_dict = dict(self.named_parameters())
+        loaded_params: Set[str] = set()
+        tied = getattr(self.config, "tie_word_embeddings", False)
+        for checkpoint_name, loaded_weight in weights:
+            name = self.map_weight_name(checkpoint_name)
+            if name is None:
+                continue
+            for param_name, weight_name, shard_id in stacked_params_mapping:
+                if weight_name not in name:
+                    continue
+                name = name.replace(weight_name, param_name)
+                param = params_dict[name]
+                weight_loader = param.weight_loader
+                weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
+                break
+            else:
+                if name in params_dict:
+                    param = params_dict[name]
+                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                    weight_loader(param, loaded_weight)
+                    loaded_params.add(name)
+                elif not (name == "lm_head.weight" and tied):
+                    logger.warning(f"Parameter {name} not found in params_dict")
+
+        if hasattr(self, "post_load_weights"):
+            self.post_load_weights()
+        return loaded_params

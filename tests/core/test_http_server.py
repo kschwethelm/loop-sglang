@@ -158,11 +158,11 @@ def test_abort_preserves_completion_count(
     tiny_checkpoint: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Scheduler aborts retain native metadata and the last generated count, including zero."""
-    from loopsgl.utils import load_tokenizer
+    from loopsgl.utils.hf_transformers import get_tokenizer
 
     monkeypatch.setattr(distributed_info, "_TP_INFO", DistributedInfo(0, 1))
     manager = DetokenizerManager.__new__(DetokenizerManager)
-    manager.tokenizer = load_tokenizer(str(tiny_checkpoint("ouro")))
+    manager.tokenizer = get_tokenizer(str(tiny_checkpoint("ouro")))
     manager.decode_map = {}
     for uid, count in ((0, 0), (1, 1)):
         if count:

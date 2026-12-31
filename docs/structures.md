@@ -42,10 +42,13 @@ Here is a breakdown of the modules for developers:
 
 - `loopsgl.core`: Provides persistent request state in `Req`, execution snapshots in `ForwardBatch`, the global inference `Context`, and user-provided `SamplingParams`.
 - `loopsgl.distributed`: Provides the interface to all-reduce and all-gather in tensor parallelism, and dataclass `DistributedInfo` which holds the TP information for a TP worker.
-- `loopsgl.layers`: Implements basic building blocks for building LLMs with TP support, including linear, layernorm, embedding, RoPE, etc.
-  They share common base classes defined in `loopsgl.layers.base`.
-- `loopsgl.models`: Implements LLM models, including Llama and Qwen3.
-  Also defines utilities for loading weights from huggingface and sharding weights.
+- `loopsgl.layers`: Implements basic building blocks for building LLMs with TP support, including linear, layernorm, embedding, RoPE, MoE, etc.
+  The layers are `nn.Module`s ported from SGLang v0.5.20, whose `quant_method` creates each layer's parameters and gives each parameter a `weight_loader` that copies this rank's shard.
+  `loopsgl.layers.quantization` holds the unquantized methods and the base classes for quantization methods.
+- `loopsgl.runtime_context`: Provides `get_parallel()`, SGLang's view of the tensor-parallel ranks and sizes that ported layers read.
+- `loopsgl.model_loader`: Builds a model on the GPU and fills its weights, from safetensors checkpoints read on the CPU or with dummy values.
+- `loopsgl.models`: Implements LLM models, including Qwen3, Qwen3-MoE and the looped models Ouro, Huginn and Dory.
+  Each model's `load_weights` maps checkpoint names to its parameters and calls their `weight_loader`s.
 - `loopsgl.attention`: Provides interface of attention Backends and implements backends of `flashattention` and `flashinfer`.
   They are called by `AttentionLayer` and use metadata stored in `Context`.
   FlashAttention and TRTLLM prepare lengths, cumulative lengths, and page tables on GPU directly into reusable eager or CUDA graph buffers.
@@ -68,3 +71,4 @@ Here is a breakdown of the modules for developers:
   `entrypoints.http_server` owns the FastAPI application, HTTP and shell serving, and the server worker lifecycle.
 - `loopsgl.kernel`: Implements custom CUDA kernels, supported by `tvm-ffi` for python binding and jit interface.
 - `loopsgl.benchmark`: Benchmark utilities.
+- `loopsgl.test`: Test runners ported from SGLang, which compare Loop-SGLang with Hugging Face Transformers.

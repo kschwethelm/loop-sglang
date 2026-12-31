@@ -29,12 +29,11 @@ You can enable distributed serving by specifying the number of GPUs with the `--
 Our framework currently supports the following looped model architectures:
 - [`Ouro`](https://huggingface.co/KristianS7/Ouro-1.4B)
 - [`Huginn`](https://huggingface.co/KristianS7/huginn-0125)
+- [`Dory`](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16)
 
 And the following standard model architectures:
 
-- [`Llama-3`](https://huggingface.co/collections/meta-llama/llama-31) series
 - [`Qwen-3`](https://huggingface.co/collections/Qwen/qwen3) series (including MoE)
-- [`Qwen-2.5`](https://huggingface.co/collections/Qwen/qwen25) series
 
 ## Chunked Prefill
 

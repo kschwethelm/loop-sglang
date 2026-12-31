@@ -17,13 +17,16 @@ def _unsupported_reason(
     backend: str, config: EngineConfig, capability: tuple[int, int], page_size: int
 ) -> str | None:
     head_dim = config.model_config.head_dim
-    major, _ = capability
+    major, minor = capability
     cuda_version = tuple(int(part) for part in (torch.version.cuda or "0.0").split(".")[:2])
     if backend == "fa":
         if major not in (8, 9, 10, 11):
             return "FlashAttention requires a supported SM8x, SM9x, SM10x, or SM11x GPU"
         if head_dim % 8 or not 0 < head_dim <= 256:
             return "FlashAttention requires head dimensions divisible by 8 and at most 256"
+        if major == 8 and minor and head_dim > 192 and config.model_config.sliding_window_size >= 0:
+            # The windowed FA3 kernels fail to launch on these GPUs.
+            return "FlashAttention sliding windows on SM86/SM89 require head dimensions at most 192"
         if major >= 10 and page_size != 128:
             # FA4 uses TMA for page size 128; other sizes restrict head dimensions.
             return "FA4 paged attention requires a page size of 128"
@@ -139,4 +142,13 @@ def select_attention_backend(config: EngineConfig) -> tuple[str, int]:
         if automatic:
             logger.info_rank0(f"Skipping attention backend {candidate}: {'; '.join(reasons)}")
 
-    raise ValueError(f"No compatible attention backend: {'; '.join(rejected)}")
+    hint = ""
+    if (
+        last_exited
+        and capability[0] == 8
+        and capability[1]
+        and model.head_dim > 192
+        and model.sliding_window_size >= 0
+    ):
+        hint = " (for CDB on SM86/SM89 with this model, use --loop-cache-policy shared with the fi backend)"
+    raise ValueError(f"No compatible attention backend: {'; '.join(rejected)}{hint}")

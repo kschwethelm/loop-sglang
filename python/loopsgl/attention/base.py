@@ -19,8 +19,20 @@ class BaseAttnMetadata(ABC):
 class BaseAttnBackend(ABC):
     @abstractmethod
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: ForwardBatch
-    ) -> torch.Tensor: ...
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer_id: int,
+        batch: ForwardBatch,
+        *,
+        sliding_window_size: int = -1,
+    ) -> torch.Tensor:
+        """Attend causally over the cached tokens of each request.
+
+        A non-negative sliding_window_size enables sliding window attention over that many preceding tokens, as in SGLang.
+        """
+        ...
 
     @abstractmethod
     def prepare_metadata(self, batch: ForwardBatch) -> None: ...
@@ -48,10 +60,17 @@ class HybridBackend(BaseAttnBackend):
         self.decode_backend = decode_backend
 
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: ForwardBatch
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer_id: int,
+        batch: ForwardBatch,
+        *,
+        sliding_window_size: int = -1,
     ) -> torch.Tensor:
         backend = self.prefill_backend if batch.is_prefill else self.decode_backend
-        return backend.forward(q, k, v, layer_id, batch)
+        return backend.forward(q, k, v, layer_id, batch, sliding_window_size=sliding_window_size)
 
     def prepare_metadata(self, batch: ForwardBatch) -> None:
         backend = self.prefill_backend if batch.is_prefill else self.decode_backend

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any, Dict, NamedTuple, Tuple
+from typing import Any, NamedTuple, Tuple
 
 import torch
 
@@ -10,12 +10,11 @@ from loopsgl.attention.selector import select_attention_backend
 from loopsgl.core import Context, ForwardBatch, Req, SamplingParams, set_global_ctx
 from loopsgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
 from loopsgl.kvcache import create_kvcache_pool
-from loopsgl.layers import set_rope_device
 from loopsgl.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
-from loopsgl.models import create_model, load_weight
+from loopsgl.model_loader import get_model
 from loopsgl.models.looped.base import BaseLoopedModel
 from loopsgl.moe import create_moe_backend
-from loopsgl.utils import div_ceil, div_even, init_logger, profile_range, torch_dtype
+from loopsgl.utils import div_ceil, div_even, init_logger, profile_range
 
 from .config import EngineConfig
 from .graph import GraphRunner, get_free_memory, mem_GB
@@ -57,9 +56,7 @@ class ModelRunner:
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
         # ======================= Model initialization ========================
-        set_rope_device(self.device)
-        with torch.device("meta"), torch_dtype(config.dtype):
-            self.model = create_model(config.model_config)
+        self.model = get_model(engine_config=config)
         self.num_kv_layers = config.model_config.num_layers
         if isinstance(self.model.model, BaseLoopedModel):
             self.model.model.loop_cache_policy = config.loop_cache_policy
@@ -72,7 +69,6 @@ class ModelRunner:
             raise ValueError(
                 f"KV cache policy {config.loop_cache_policy!r} requires a looped model"
             )
-        self.model.load_state_dict(self._load_weight_state_dict(config))
         if config.model_config.is_moe:
             self.ctx.moe_backend = self.moe_backend = create_moe_backend(config.moe_backend)
         self._init_runtime_buffers(config, init_free_memory)
@@ -181,20 +177,6 @@ class ModelRunner:
             tp_cpu_group = torch.distributed.new_group(backend="gloo")
             assert tp_cpu_group is not None
         return tp_cpu_group
-
-    def _load_weight_state_dict(self, config: EngineConfig) -> Dict[str, torch.Tensor]:
-        if config.use_dummy_weight:
-            return {
-                k: torch.randn_like(v, device=self.device)
-                for k, v in self.model.state_dict().items()
-            }
-        else:
-            return {
-                k: v.to(self.dtype)
-                for k, v in load_weight(
-                    config.model_path, self.device, model_config=config.model_config
-                )
-            }
 
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
         new_free_memory = self._sync_get_memory()[0]
@@ -329,8 +311,8 @@ def _align_up_32(num: int) -> int:
     return (num + 31) // 32 * 32
 
 
-def _adjust_config(config: EngineConfig):
-    def override(attr: str, value: Any):  # this is dangerous, use with caution
+def _adjust_config(config: EngineConfig) -> None:
+    def override(attr: str, value: Any) -> None:  # this is dangerous, use with caution
         object.__setattr__(config, attr, value)
 
     backend, page_size = select_attention_backend(config)
