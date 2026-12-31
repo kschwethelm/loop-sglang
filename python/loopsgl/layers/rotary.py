@@ -5,11 +5,10 @@ import math
 from typing import Any, Callable, Dict, Tuple
 
 import torch
+from torch import nn
 
-from .base import StateLessOP
 
-
-class RotaryEmbedding(StateLessOP):
+class RotaryEmbedding(nn.Module):
     def __init__(
         self,
         head_size: int,
@@ -30,8 +29,8 @@ class RotaryEmbedding(StateLessOP):
         freqs = torch.einsum("i,j -> ij", t, inv_freq)
         cos = freqs.cos()
         sin = freqs.sin()
-        # buffer, so don't load/save
-        self._cos_sin_cache = torch.cat((cos, sin), dim=-1)
+        # Derived from the config, so neither loaded nor saved.
+        self.register_buffer("cos_sin_cache", torch.cat((cos, sin), dim=-1), persistent=False)
 
         from flashinfer import apply_rope_with_cos_sin_cache_inplace
 
@@ -48,7 +47,7 @@ class RotaryEmbedding(StateLessOP):
             query=query,
             key=key,
             head_size=self.head_size,
-            cos_sin_cache=self._cos_sin_cache,
+            cos_sin_cache=self.cos_sin_cache,
             is_neox=self.is_neox_style,
         )
         return query, key
@@ -130,14 +129,6 @@ def _get_rope(
     raise ValueError(f"Unsupported {rope_scaling = }")
 
 
-_ROPE_DEVICE: torch.device | None = None
-
-
-def set_rope_device(device: torch.device):
-    global _ROPE_DEVICE
-    _ROPE_DEVICE = device
-
-
 @functools.cache
 def get_rope(
     head_dim: int,
@@ -147,17 +138,9 @@ def get_rope(
     rope_scaling: Tuple[Tuple[str, Any], ...] | None = None,
     is_neox_style: bool = True,
 ) -> RotaryEmbedding:
+    """Return one shared RotaryEmbedding per configuration, built on the current default device."""
     rope_map = dict(rope_scaling) if rope_scaling is not None else None
-    t = torch.tensor([])
-    if t.device == torch.device("meta"):
-        # we cannot use meta device for rope
-        if _ROPE_DEVICE is None:
-            raise RuntimeError(
-                "We cannot use meta device for rope. Please call set_rope_device() first."
-            )
-        with torch.device(_ROPE_DEVICE):
-            return _get_rope(head_dim, rotary_dim, max_position, base, rope_map, is_neox_style)
     return _get_rope(head_dim, rotary_dim, max_position, base, rope_map, is_neox_style)
 
 
-__all__ = ["get_rope", "RotaryEmbedding", "set_rope_device"]
+__all__ = ["get_rope", "RotaryEmbedding"]

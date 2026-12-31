@@ -8,7 +8,8 @@ import torch
 
 from loopsgl.core import LoopParams
 from loopsgl.distributed import DistributedInfo
-from loopsgl.utils import cached_load_hf_config, get_free_port, parse_model_override_args
+from loopsgl.utils import get_free_port
+from loopsgl.utils.hf_transformers import get_config, parse_model_override_args
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -72,7 +73,7 @@ class EngineConfig:
 
     @cached_property
     def hf_config(self) -> PretrainedConfig:
-        return cached_load_hf_config(self.model_path, self.model_override_args)
+        return get_config(self.model_path, self.model_override_args)
 
     @cached_property
     def model_config(self) -> ModelConfig:

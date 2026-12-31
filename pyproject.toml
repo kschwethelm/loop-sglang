@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loopsgl"
-version = "0.1.1"
+version = "0.2.0.dev0"
 description = "Serving looped language models with a runtime that originated in Mini-SGLang and increasingly follows SGLang."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {text = "MIT"}
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -15,7 +15,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -26,7 +25,7 @@ dependencies = [
     "msgpack",
     "modelscope",
     "torch<2.10.0",
-    "transformers>=4.56.0,<=4.57.3",
+    "transformers>=5.24.0,<=5.24.1",
     "flashinfer-python==0.6.6",
     "pyzmq",
     "uvicorn",
@@ -59,7 +58,7 @@ dev = [
     "pyarrow",
 ]
 eval = [
-    "lm-eval>=0.4.13,<0.5",
+    "lm-eval[math]>=0.4.13,<0.5",
 ]
 
 [tool.setuptools]
@@ -75,7 +74,7 @@ where = ["python"]
 
 [tool.black]
 line-length = 100
-target-version = ['py310']
+target-version = ['py311']
 include = '\.pyi?$'
 extend-exclude = '''
 /(
@@ -92,7 +91,7 @@ extend-exclude = '''
 '''
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 lint.select = [
     "W",  # pycodestyle warnings
@@ -132,7 +131,7 @@ markers = [
 ]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true

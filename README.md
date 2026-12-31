@@ -19,8 +19,8 @@ CDB forms new batches between loop steps, allowing individual tokens to exit at 
 
 - **Efficient scheduling**: Full-depth CB and depth-adaptive CDB schedulers, including an optional C++ scheduler for CDB inspired by [LoopServe](https://arxiv.org/abs/2612.20507).
 - **Separate prefill and decode depths**: Configure different numbers of loop steps for prompt processing and token generation.
-- **Supported looped models**: All four [Ouro](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference) versions and [Huginn](https://huggingface.co/KristianS7/huginn-0125).
-  Use our model forks for compatibility with Loop-SGLang: [forks on HF](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference).
+- **Supported looped models**: All four [Ouro](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference) versions, [Huginn](https://huggingface.co/KristianS7/huginn-0125), and [Dory 1.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16).
+  For Ouro and Huginn, use our model forks: [forks on HF](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference).
 - **Looped KV caches**: Depth-indexed, last-exited, and fully shared looped KV policies.
 - **Downstream task evaluation**: [lm-eval](https://github.com/eleutherai/lm-evaluation-harness) integration, including continuation likelihood with forced decoding needed for evaluating early exits and shared KV caches.
 - **Runtime benchmarking**:  via `loopsgl.benchmark`.
@@ -52,7 +52,7 @@ The default cache sizes target a single 80 GB H100.
 We recommend using `uv` for a fast and reliable installation (note that `uv` does not conflict with `conda`).
 
 ```bash
-# Create a virtual environment (Python 3.10+ recommended)
+# Create a virtual environment (Python 3.11+ required)
 uv venv --python=3.12
 source .venv/bin/activate
 ```

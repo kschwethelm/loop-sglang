@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any, Dict, Union
 
+import torch
 from transformers import PretrainedConfig
 
 from loopsgl.core import LoopParams
+from loopsgl.utils import init_logger
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,9 @@ class ModelConfig:
     norm_topk_prob: bool
     model_type: str
     architectures: list[str]
+    # The number of preceding tokens a windowed layer attends to, and -1 without a window.
+    # Follows SGLang's attention-layer attribute, which is the HF window size minus one.
+    sliding_window_size: int = -1
     loop_params: LoopParams = LoopParams(loop_steps=1)
     hf_config: PretrainedConfig | None = None
 
@@ -57,28 +64,28 @@ class ModelConfig:
     def from_hf(
         cls, config: PretrainedConfig, *, loop_params: LoopParams | None = None
     ) -> ModelConfig:
-        if hasattr(config, "text_config") and config.text_config is not None:
-            top = config
-            config = config.text_config
-            for attr in ("architectures", "rope_theta", "rope_scaling"):
-                if not getattr(config, attr, None) and getattr(top, attr, None):
-                    setattr(config, attr, getattr(top, attr))
-
         num_kv_heads = getattr(config, "num_key_value_heads", config.num_attention_heads)
         head_dim = (
             getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         )
         tie_word_embeddings = getattr(config, "tie_word_embeddings", False)
-        model_type = getattr(config, "model_type", "llama")
+        model_type = getattr(config, "model_type", "")
         num_experts = getattr(config, "num_local_experts", getattr(config, "num_experts", 0))
         num_experts_per_tok = getattr(config, "num_experts_per_tok", 0)
         moe_intermediate_size = getattr(config, "moe_intermediate_size", 0)
         norm_topk_prob = getattr(config, "norm_topk_prob", False)
-        architectures = getattr(config, "architectures", ["LlamaForCausalLM"])
+        architectures = getattr(config, "architectures", None) or []
 
-        # Llama/Qwen: rope_theta is a direct attr; Mistral: it's inside rope_scaling dict
-        rope_scaling = getattr(config, "rope_scaling", None)
-        rope_theta = getattr(config, "rope_theta", None) or rope_scaling["rope_theta"]
+        # Transformers 5 moves rope_theta into rope_parameters, as read in SGLang's qwen3.py.
+        rope_parameters = getattr(config, "rope_parameters", None)
+        if rope_parameters and "rope_theta" in rope_parameters:
+            rope_theta = rope_parameters["rope_theta"]
+            rope_scaling = rope_parameters
+        else:
+            rope_theta = getattr(config, "rope_theta", None)
+            rope_scaling = getattr(config, "rope_scaling", None)
+        if rope_theta is None:
+            raise ValueError("The model config must define rope_theta")
         params = loop_params or LoopParams()
         decode_steps = (
             params.loop_steps if params.loop_steps is not None else getattr(config, "loop_steps", 1)
@@ -109,6 +116,7 @@ class ModelConfig:
             num_experts_per_tok=num_experts_per_tok,
             moe_intermediate_size=moe_intermediate_size,
             norm_topk_prob=norm_topk_prob,
+            sliding_window_size=getattr(config, "sliding_window_size", -1),
             model_type=model_type,
             architectures=architectures,
             loop_params=LoopParams(
@@ -122,3 +130,57 @@ class ModelConfig:
             ),
             hf_config=config,
         )
+
+
+# Adapted from SGLang v0.5.20: python/sglang/srt/configs/model_config.py.
+# Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
+_STR_DTYPE_TO_TORCH_DTYPE = {
+    "half": torch.float16,
+    "float16": torch.float16,
+    "float": torch.float32,
+    "float32": torch.float32,
+    "bfloat16": torch.bfloat16,
+}
+
+
+def get_and_verify_dtype(
+    config: Union[PretrainedConfig, Dict[str, Any]],
+    dtype: Union[str, torch.dtype],
+) -> torch.dtype:
+    """Resolve inference dtype from checkpoint metadata and explicit overrides."""
+    # Checkpoint dtype metadata can be absent or None.
+    if isinstance(config, dict):
+        config_dtype = config.get("dtype", None) or config.get("torch_dtype", None)
+    else:
+        config_dtype = getattr(config, "dtype", None)
+    if isinstance(config_dtype, str):
+        config_dtype = _STR_DTYPE_TO_TORCH_DTYPE.get(config_dtype, None)
+    if config_dtype is None:
+        config_dtype = torch.float32
+
+    if isinstance(dtype, str):
+        dtype = dtype.lower()
+        if dtype == "auto":
+            if config_dtype == torch.float32:
+                # Following the common practice, we use float16 for float32 models.
+                torch_dtype = torch.float16
+            else:
+                torch_dtype = config_dtype
+        else:
+            if dtype not in _STR_DTYPE_TO_TORCH_DTYPE:
+                raise ValueError(f"Unknown dtype: {dtype}")
+            torch_dtype = _STR_DTYPE_TO_TORCH_DTYPE[dtype]
+    elif isinstance(dtype, torch.dtype):
+        torch_dtype = dtype
+    else:
+        raise ValueError(f"Unknown dtype: {dtype}")
+
+    if torch_dtype != config_dtype:
+        if torch_dtype == torch.float32:
+            logger.debug("Upcasting %s to %s.", config_dtype, torch_dtype)
+        elif config_dtype == torch.float32:
+            logger.debug("Downcasting %s to %s.", config_dtype, torch_dtype)
+        else:
+            logger.debug("Casting %s to %s.", config_dtype, torch_dtype)
+
+    return torch_dtype

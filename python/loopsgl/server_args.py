@@ -9,12 +9,9 @@ from typing import Any, List, Tuple
 from loopsgl.core import LoopParams
 from loopsgl.distributed import DistributedInfo
 from loopsgl.managers.scheduler_components.config import CDBConfig, SchedulerConfig
-from loopsgl.utils import (
-    cached_load_hf_config,
-    get_and_verify_dtype,
-    init_logger,
-    parse_model_override_args,
-)
+from loopsgl.models.config import get_and_verify_dtype
+from loopsgl.utils import init_logger
+from loopsgl.utils.hf_transformers import get_config, parse_model_override_args
 
 
 @dataclass(frozen=True)
@@ -408,7 +405,7 @@ def _from_cli_args(args: argparse.Namespace, run_shell: bool = False) -> Tuple[S
     del kwargs["model_source"]
 
     kwargs["dtype"] = get_and_verify_dtype(
-        cached_load_hf_config(
+        get_config(
             kwargs["model_path"], parse_model_override_args(kwargs["json_model_override_args"])
         ),
         kwargs["dtype"],

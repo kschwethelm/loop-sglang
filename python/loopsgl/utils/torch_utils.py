@@ -1,27 +1,11 @@
 from __future__ import annotations
 
 import functools
-from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import TYPE_CHECKING
+from contextlib import AbstractContextManager, nullcontext
 
 from loopsgl.env import ENV
 
-if TYPE_CHECKING:
-    import torch
-
 _NULL_CONTEXT = nullcontext()
-
-
-@contextmanager
-def torch_dtype(dtype: torch.dtype):
-    import torch  # real import when used
-
-    old_dtype = torch.get_default_dtype()
-    torch.set_default_dtype(dtype)
-    try:
-        yield
-    finally:
-        torch.set_default_dtype(old_dtype)
 
 
 def profile_range(debug_name: str | None) -> AbstractContextManager[None]:

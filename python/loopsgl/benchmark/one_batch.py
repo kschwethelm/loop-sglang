@@ -521,9 +521,9 @@ def latency_test(server_args: ServerArgs, bench_args: BenchArgs) -> List[dict[st
     custom_inputs: List[List[int]] = []
     try:
         if bench_args.prompt_filename:
-            from loopsgl.utils import load_tokenizer
+            from loopsgl.utils.hf_transformers import get_tokenizer
 
-            tokenizer = load_tokenizer(server_args.model_path)
+            tokenizer = get_tokenizer(server_args.model_path)
             prompts = Path(bench_args.prompt_filename).read_text(encoding="utf-8").splitlines()
             custom_inputs = [
                 tokenizer.encode(prompt.strip()) for prompt in prompts if prompt.strip()

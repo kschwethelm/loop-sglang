@@ -32,9 +32,7 @@ class CDBGraphRunner(GraphRunner):
             logger.info_rank0("CDB CUDA graphs are disabled")
             return
         self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list)
-        self.buffer = GraphCaptureBuffer.init(
-            self.max_graph_bs, vocab_size, self.device, logits_dtype=self.model_runner.dtype
-        )
+        self.buffer = GraphCaptureBuffer.init(self.max_graph_bs, vocab_size, self.device)
         self.next_tokens = torch.empty(self.max_graph_bs, dtype=torch.int32, device=self.device)
         self.slots = self.model_runner.padding_state_slots[: self.max_graph_bs].clone()
         self.depths = torch.zeros(self.max_graph_bs, dtype=torch.int32, device=self.device)

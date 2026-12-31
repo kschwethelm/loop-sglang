@@ -1,16 +1,16 @@
 from typing import Tuple
 
 import torch
+from torch import nn
 
-from .base import BaseOP
 
-
-class RMSNorm(BaseOP):
-    def __init__(self, size: int, eps: float) -> None:
+class RMSNorm(nn.Module):
+    def __init__(self, hidden_size: int, eps: float) -> None:
         from flashinfer import rmsnorm
 
+        super().__init__()
         self.eps = eps
-        self.weight = torch.empty(size)
+        self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=False)
         self.rmsnorm = rmsnorm
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -20,12 +20,15 @@ class RMSNorm(BaseOP):
         self.rmsnorm(x, self.weight, self.eps, out=x)
 
 
-class RMSNormFused(BaseOP):
-    def __init__(self, size: int, eps: float) -> None:
+class RMSNormFused(nn.Module):
+    """RMSNorm that adds the residual first when one is given, with no SGLang counterpart."""
+
+    def __init__(self, hidden_size: int, eps: float) -> None:
         from flashinfer import fused_add_rmsnorm, rmsnorm
 
+        super().__init__()
         self.eps = eps
-        self.weight = torch.empty(size)
+        self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=False)
         self.rmsnorm = rmsnorm
         self.fused_add_rmsnorm = fused_add_rmsnorm
 

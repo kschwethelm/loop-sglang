@@ -13,28 +13,41 @@ from loopsgl.managers.scheduler import run_scheduler_process
 from loopsgl.managers.scheduler_components.config import CDBConfig
 
 LOOP_STEPS = 4
-EOS_TOKENS = [10, 53]  # The random model generates each of them now and then.
+EOS_TOKENS = {
+    "ouro": [10, 53],
+    "huginn": [10, 53],
+    "dory": [7],
+}  # Tokens each random model generates now and then to exercise early EOS.
 MAX_ROUNDING_MARGIN = 0.5  # Largest logprob margin that bf16 rounding may overturn.
 
 
 def _run_scheduler(config: Any, ack_queue: Any, **kwargs: Any) -> None:
     """Serve a random model that is the same on every GPU and keeps rounding errors small."""
     from loopsgl.managers.cdb_scheduler import CDBScheduler
-    from loopsgl.model_executor.model_runner import ModelRunner
+    from loopsgl.model_executor import model_runner
 
-    def random_weights(runner: ModelRunner, config: Any) -> dict[str, torch.Tensor]:
+    original_get_model = model_runner.get_model
+
+    def random_model(*, engine_config: Any) -> Any:
+        model = original_get_model(engine_config=engine_config)
+        is_dory = engine_config.model_config.hf_config.model_type == "dory"
         generator = torch.Generator().manual_seed(0)
-        weights = {}
-        for name, value in runner.model.state_dict().items():
-            weight = torch.randn(value.shape, dtype=value.dtype, generator=generator)
-            if "norm" in name:
-                weight.fill_(1)
-            elif not any(key in name for key in ("embed", "lm_head", "early_exit_gate")):
-                weight.mul_(0.1)
-            weights[name] = weight.to(runner.device)
-        return weights
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                weight = torch.randn(param.shape, dtype=param.dtype, generator=generator)
+                if is_dory:
+                    # Dory divides learned scales by initializer_range (~0.0177) in post_load_weights.
+                    weight.mul_(0.02)
+                elif "norm" in name:
+                    weight.fill_(1)
+                elif not any(key in name for key in ("embed", "lm_head", "early_exit_gate")):
+                    weight.mul_(0.1)
+                param.copy_(weight.to(param.device))
+            if hasattr(model, "post_load_weights"):
+                model.post_load_weights()
+        return model
 
-    ModelRunner._load_weight_state_dict = random_weights
+    model_runner.get_model = random_model
     if config.cdb_config.cpp_scheduler and config.retraction_mode == "none":
         del CDBScheduler._run_coda  # Only memory pressure may hand loop steps back to Python.
     run_scheduler_process(config, ack_queue, **kwargs)
@@ -45,13 +58,18 @@ class _TestEngine(Engine):
 
 
 def _generate(
-    checkpoint: Path, requests: list[dict[str, Any]], *, concurrent: bool, **kwargs: Any
+    checkpoint: Path,
+    requests: list[dict[str, Any]],
+    *,
+    eos_tokens: list[int],
+    concurrent: bool,
+    **kwargs: Any,
 ) -> tuple[list[dict[str, Any]], int]:
     """Return the outputs of all requests and the number of retractions."""
     engine = _TestEngine(
         str(checkpoint),
         use_dummy_weight=True,
-        json_model_override_args=json.dumps({"eos_token_id": EOS_TOKENS}),
+        json_model_override_args=json.dumps({"eos_token_id": eos_tokens}),
         scheduler="cdb",
         loop_params=LoopParams(loop_steps=LOOP_STEPS, exit_threshold=0.5),
         max_running_req=4,
@@ -79,6 +97,7 @@ def _generate(
 
 
 @pytest.mark.cuda
+@pytest.mark.parametrize("model", ["ouro", "huginn", "dory"])
 @pytest.mark.parametrize(
     ("cpp_scheduler", "loop_cache_policy", "retraction_mode"),
     [
@@ -88,13 +107,15 @@ def _generate(
     ],
 )
 def test_cpp_scheduler_outputs(
+    model: str,
     cpp_scheduler: str,
     loop_cache_policy: str,
     retraction_mode: str,
     tiny_checkpoint: Callable[[str], Path],
 ) -> None:
     """Concurrent requests on the C++ scheduler match single requests on the Python scheduler."""
-    checkpoint = tiny_checkpoint("ouro")
+    checkpoint = tiny_checkpoint(model)
+    eos_tokens = EOS_TOKENS[model]
     immediate = cpp_scheduler == "immediate"
     generator = torch.Generator().manual_seed(0)
 
@@ -122,6 +143,7 @@ def test_cpp_scheduler_outputs(
     references, _ = _generate(
         checkpoint,
         requests,
+        eos_tokens=eos_tokens,
         concurrent=False,
         cdb_config=CDBConfig(min_coda_batch_size=1, disable_lookahead_exit=immediate),
         loop_cache_policy=loop_cache_policy,
@@ -131,6 +153,7 @@ def test_cpp_scheduler_outputs(
     outputs, num_retractions = _generate(
         checkpoint,
         requests,
+        eos_tokens=eos_tokens,
         concurrent=True,
         cdb_config=CDBConfig(min_coda_batch_size=1, cpp_scheduler=cpp_scheduler),
         loop_cache_policy=loop_cache_policy,
@@ -157,7 +180,7 @@ def test_cpp_scheduler_outputs(
             # Batches round differently, so the second best token may win a close decision.
             best, second = reference["meta_info"]["output_top_logprobs"][index]
             assert best[0] - second[0] <= MAX_ROUNDING_MARGIN
-            assert token == second[1] or (token is None and second[1] in EOS_TOKENS)
+            assert token == second[1] or (token is None and second[1] in eos_tokens)
     assert num_early_ends > 0
     # Rounding may also change a close exit decision, but hardly in several requests.
     assert num_other_exits <= 1

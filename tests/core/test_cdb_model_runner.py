@@ -31,7 +31,10 @@ def test_greedy_prelude_state(device: str, exit_threshold: float | None) -> None
     model._exit_gate_type = "early_exit"
     model.loop_params = LoopParams(loop_steps=4, exit_threshold=exit_threshold)
     model.embed_tokens = SimpleNamespace(
-        weight=embedding, tp_size=1, forward=lambda ids: F.embedding(ids, embedding)
+        weight=embedding,
+        tp_size=1,
+        num_embeddings=vocab,
+        forward=lambda ids: F.embedding(ids, embedding),
     )
     runner = CDBModelRunner.__new__(CDBModelRunner)
     runner.model = SimpleNamespace(model=model)

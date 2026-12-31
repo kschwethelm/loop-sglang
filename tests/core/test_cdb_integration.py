@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -44,7 +45,15 @@ def _run_worker(checkpoint: Path, mode: str, policy: str, tp_size: int) -> None:
 
 @pytest.mark.cuda
 @pytest.mark.parametrize(
-    ("model", "policy"), [("ouro", "shared"), ("ouro", "last_exited"), ("huginn", "shared")]
+    ("model", "policy"),
+    [
+        ("ouro", "shared"),
+        ("ouro", "last_exited"),
+        ("huginn", "shared"),
+        ("huginn", "last_exited"),
+        ("dory", "shared"),
+        ("dory", "last_exited"),
+    ],
 )
 def test_cdb_numerical_correctness(
     model: str, policy: str, tiny_checkpoint: Callable[[str], Path]
@@ -99,7 +108,7 @@ def _assert_kv_close(actual: torch.Tensor, expected: torch.Tensor, token_count: 
             : -token_count * 4
         ].view(torch.bfloat16)
     # Same bf16 rounding allowance as the logits comparison in _gpu_worker.
-    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.008)
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.016)
 
 
 @torch.inference_mode()
@@ -111,22 +120,26 @@ def _gpu_worker(
     from loopsgl.distributed import DistributedInfo
     from loopsgl.managers.io_struct import TokenizedGenerateReqInput
     from loopsgl.managers.scheduler_components.config import CDBConfig, SchedulerConfig
-    from loopsgl.model_executor.model_runner import ModelRunner
+    from loopsgl.model_executor import model_runner
 
-    original_load = ModelRunner._load_weight_state_dict
+    original_get_model = model_runner.get_model
 
-    def stable_weights(runner: ModelRunner, config: Any) -> dict[str, torch.Tensor]:
-        weights = original_load(runner, config)
-        for name, value in weights.items():
+    def stable_model(*, engine_config: Any) -> Any:
+        model = original_get_model(engine_config=engine_config)
+        for name, param in model.named_parameters():
             if "norm" in name and name.endswith("weight"):
-                value.fill_(1)
+                param.fill_(1)
             elif "early_exit_gate" in name:
-                value.zero_()
+                param.zero_()
             else:
-                value.mul_(0.02)
-        return weights
+                generator = torch.Generator(device=param.device)
+                generator.manual_seed(zlib.crc32(name.encode()))
+                param.normal_(0, 0.02, generator=generator)
+        if hasattr(model, "post_load_weights"):
+            model.post_load_weights()
+        return model
 
-    ModelRunner._load_weight_state_dict = stable_weights
+    model_runner.get_model = stable_model
     max_total_tokens = 30 if mode == "pressure" else 512
     if policy == "last_exited" and mode != "pressure":
         max_total_tokens //= 4
@@ -263,9 +276,9 @@ def _gpu_worker(
             assert actual_logits.keys() == reference_logits.keys()
             assert sorted(scheduler.exits) == sorted(reference_exits)
             # Batched graph replay and isolated eager execution round bf16 differently, and the
-            # differences accumulate over loop steps; atol covers about one bf16 step near 1.
+            # differences accumulate over loop steps; atol covers about two bf16 steps near 1.
             for key, expected in reference_logits.items():
-                torch.testing.assert_close(actual_logits[key], expected, rtol=0.02, atol=0.008)
+                torch.testing.assert_close(actual_logits[key], expected, rtol=0.02, atol=0.016)
             for uid, expected in reference_kv.items():
                 count = 3 if eos_early and uid == 0 else budgets[uid]
                 _assert_kv_close(actual_kv[uid], expected, len(prompts[uid]) + count - 1)

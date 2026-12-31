@@ -5,7 +5,7 @@ from typing import Callable
 
 import pytest
 import torch
-from loopsgl.models.looped.config import HuginnConfig, OuroConfig
+from loopsgl.configs import DoryConfig, HuginnConfig, OuroConfig
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
@@ -47,7 +47,29 @@ def tiny_checkpoint(tmp_path: Path) -> Callable[[str], Path]:
             "tie_word_embeddings": False,
             "eos_token_id": 2,
         }
-        if model == "huginn":
+        if model == "dory":
+            sliding, full, mlp = "sliding_attention", "full_attention", "mlp"
+            hf_config = DoryConfig(
+                architectures=["DoryForCausalLM"],
+                vocab_size=64,
+                hidden_size=128,
+                intermediate_size=192,
+                num_hidden_layers=8,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=64,
+                max_position_embeddings=128,
+                # Shorter than the test prompts, so the window masks tokens.
+                sliding_window=4,
+                layer_types=[sliding, mlp, sliding, mlp, full, mlp, sliding, mlp],
+                n_input_layers=2,
+                n_recurrent_layers=4,
+                n_output_layers=2,
+                eos_token_id=2,
+            )
+        elif model == "huginn":
+            # One prelude, core, and coda layer each.
+            config["num_hidden_layers"] = 3
             hf_config = HuginnConfig(
                 **config,
                 architectures=["RavenForCausalLM"],

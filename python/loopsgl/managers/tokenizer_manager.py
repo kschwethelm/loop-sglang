@@ -19,7 +19,8 @@ from loopsgl.managers.io_struct import (
     StrOutput,
     TokenizedGenerateReqInput,
 )
-from loopsgl.utils import ZmqAsyncPullQueue, ZmqAsyncPushQueue, init_logger, load_tokenizer
+from loopsgl.utils import ZmqAsyncPullQueue, ZmqAsyncPushQueue, init_logger
+from loopsgl.utils.hf_transformers import get_tokenizer
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -116,7 +117,7 @@ class TokenizerManager:
 
     def __init__(self, server_args: ServerArgs) -> None:
         self.server_args = server_args
-        self.tokenizer = load_tokenizer(server_args.model_path)
+        self.tokenizer = get_tokenizer(server_args.model_path)
         self.max_req_input_len = server_args.max_seq_len
         self.max_loop_depth = server_args.model_config.loop_params.loop_steps or 1
         self.min_exit_depth = 1 if server_args.cdb_config.disable_lookahead_exit else 2

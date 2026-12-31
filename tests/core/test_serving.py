@@ -185,7 +185,7 @@ def test_failed_point_is_not_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     monkeypatch.setattr(serving, "_create_bench_client_session", Session)
     monkeypatch.setattr(serving, "async_request_sglang_generate", failed_request)
-    monkeypatch.setattr(serving, "load_tokenizer", lambda *args: None)
+    monkeypatch.setattr(serving, "get_tokenizer", lambda *args: None)
     monkeypatch.setattr(serving, "get_dataset", lambda *args, **kwargs: [DatasetRow([8, 9], 2, 4)])
     with pytest.raises(RuntimeError, match="1 of 1 requests failed"):
         asyncio.run(serving.benchmark(args))
@@ -242,7 +242,7 @@ def test_serving_cycles_replay_workload(
     monkeypatch.setattr(serving, "_create_bench_client_session", lambda: session)
     monkeypatch.setattr(serving, "async_request_sglang_generate", complete_request)
     monkeypatch.setattr(
-        serving, "load_tokenizer", lambda *args: SimpleNamespace(encode=lambda *args, **kwargs: [])
+        serving, "get_tokenizer", lambda *args: SimpleNamespace(encode=lambda *args, **kwargs: [])
     )
     monkeypatch.setattr(serving, "get_dataset", lambda *args, **kwargs: rows)
     output = tmp_path / "result.jsonl"

@@ -66,7 +66,14 @@ class FlashAttentionBackend(BaseAttnBackend):
         logger.info_rank0(f"Using FlashAttention backend: FA{self.version}")
 
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: ForwardBatch
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer_id: int,
+        batch: ForwardBatch,
+        *,
+        sliding_window_size: int = -1,
     ) -> torch.Tensor:
         metadata = batch.attn_metadata
         assert isinstance(metadata, FAMetadata)
@@ -90,6 +97,7 @@ class FlashAttentionBackend(BaseAttnBackend):
             max_seqlen_q=metadata.max_seqlen_q,
             softmax_scale=self.scale,
             version=self.version,
+            window_size=(sliding_window_size, 0) if sliding_window_size >= 0 else (-1, -1),
         )
 
     def prepare_core_metadata(self, batch: ForwardBatch, depths: int | torch.Tensor) -> None:

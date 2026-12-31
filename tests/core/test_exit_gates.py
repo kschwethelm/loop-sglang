@@ -6,7 +6,7 @@ import pytest
 import torch
 from loopsgl.core import LoopParams
 from loopsgl.kernel.exit_gates import ouro_exit_gate
-from loopsgl.layers import LinearReplicated
+from loopsgl.layers.linear import ReplicatedLinear
 from loopsgl.models.looped.base import BaseLoopedModel
 from loopsgl.models.looped.huginn import HuginnModel
 from loopsgl.models.looped.ouro import OuroModel
@@ -19,7 +19,7 @@ def test_ouro_cumulative_exit_state(dtype: torch.dtype) -> None:
     model.min_loop_steps = 1
     model._exit_gate_type = "early_exit"
     model.loop_params = LoopParams(loop_steps=4, exit_threshold=0.5)
-    model.early_exit_gate = SimpleNamespace(forward=lambda hidden: hidden[:, :1])
+    model.early_exit_gate = SimpleNamespace(forward=lambda hidden: (hidden[:, :1], None))
     hidden = torch.logit(torch.tensor([[0.3], [0.1]])).to(dtype)
     initial = model.init_exit_state(hidden)
     first_signal, first_state = model.exit_signal(hidden, initial, 0)
@@ -91,14 +91,16 @@ def test_exit_gate_cuda_graph(model_type: type[BaseLoopedModel], dtype: torch.dt
     hidden = torch.ones(4, 128, device="cuda", dtype=dtype)
     previous = torch.zeros_like(hidden)
     model = model_type.__new__(model_type)
+    torch.nn.Module.__init__(model)
     model.loop_params = LoopParams(loop_steps=4, exit_threshold=0.5)
     if model_type is OuroModel:
         model.min_loop_steps = 1
         model._exit_gate_type = "early_exit"
-        gate = LinearReplicated(128, 1, has_bias=True)
-        gate.weight = torch.zeros(1, 128, device="cuda", dtype=dtype)
-        gate.weight[:, 0] = 1
-        gate.bias = torch.zeros(1, device="cuda", dtype=dtype)
+        with torch.device("cuda"):
+            gate = ReplicatedLinear(128, 1, bias=True, params_dtype=dtype)
+        gate.weight.data.zero_()
+        gate.weight.data[:, 0] = 1
+        gate.bias.data.zero_()
         model.early_exit_gate = gate
         hidden[:, 0] = -0.8472978604  # Sigmoid probability 0.3.
     state = model.init_exit_state(previous)

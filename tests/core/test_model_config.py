@@ -4,9 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from huggingface_hub.errors import StrictDataclassClassValidationError
+from loopsgl.configs import DoryConfig, OuroConfig
 from loopsgl.core import LoopParams
 from loopsgl.models.config import ModelConfig
-from loopsgl.models.looped.config import OuroConfig
 from loopsgl.models.looped.huginn import HuginnModel
 
 
@@ -41,13 +42,29 @@ def test_rotary_style_config(fields: dict[str, bool], expected: bool) -> None:
     assert ModelConfig.from_hf(config).rotary_config.is_neox_style is expected
 
 
+def test_dory_sliding_window_size() -> None:
+    """The HF window counts the current token, and full-attention layouts have no window."""
+    assert ModelConfig.from_hf(DoryConfig()).sliding_window_size == 1023
+
+    full_only = DoryConfig(
+        layer_types=["full_attention", "mlp"] * 36,
+        sliding_window=None,
+        rope_parameters={"full_attention": {"rope_type": "default", "rope_theta": 1e7}},
+    )
+    assert ModelConfig.from_hf(full_only).sliding_window_size == -1
+    full_only.validate()
+
+    with pytest.raises(StrictDataclassClassValidationError, match="recurrent_kv_cache_mode"):
+        DoryConfig(recurrent_kv_cache_mode="last_loop")
+
+
 @pytest.mark.parametrize("std", [0.0, -0.1])
 def test_huginn_nonpositive_state_init_std(std: float) -> None:
     """Nonpositive initialization variance preserves the zero recurrent state."""
     injection = torch.ones(3, 8)
     model = HuginnModel.__new__(HuginnModel)
     model.embed_tokens = SimpleNamespace(forward=lambda input_ids: injection)
-    model.prelude = SimpleNamespace(op_list=[])
+    model.prelude = []
     model._embed_scale = 2.0
     model._state_init = "like-init"
     model._state_init_std = std

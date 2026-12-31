@@ -49,6 +49,8 @@ class LoopSGLangLM(TemplateLM):
         dtype: str | torch.dtype = "bfloat16",
         device: str | None = "cuda",
         think_end_token: str | None = None,
+        enable_thinking: bool | None = None,
+        chat_template_args: dict[str, Any] | None = None,
         loop_steps: int | None = None,
         prefill_loop_steps: int | None = None,
         exit_threshold: float | None = None,
@@ -136,6 +138,10 @@ class LoopSGLangLM(TemplateLM):
         self._max_gen_toks = max_gen_toks
         self.add_bos_token = add_bos_token or "gemma" in pretrained.lower()
         self.think_end_token = think_end_token
+        self.chat_template_args = dict(chat_template_args or {})
+        if enable_thinking is not None:
+            self.chat_template_args["enable_thinking"] = enable_thinking
+        self.enable_thinking = self.chat_template_args.get("enable_thinking")
         self.score_first_token_in_decode = score_first_token_in_decode
 
     @property
@@ -191,10 +197,13 @@ class LoopSGLangLM(TemplateLM):
         add_generation_prompt: bool = True,
         chat_template_kwargs: Dict[str, Any] | None = None,
     ) -> str:
+        merged_kwargs = dict(self.chat_template_args)
+        if chat_template_kwargs is not None:
+            merged_kwargs.update(chat_template_kwargs)
         return self.model.tokenizer_manager.apply_chat_template(
             chat_history,
             add_generation_prompt=add_generation_prompt,
-            chat_template_kwargs=chat_template_kwargs,
+            chat_template_kwargs=merged_kwargs or None,
         )
 
     def set_cache_hook(self, cache_hook: CacheHook) -> None:
@@ -378,6 +387,7 @@ class LoopSGLangLM(TemplateLM):
                 "max_gen_toks": self.max_gen_toks,
                 "add_bos_token": self.add_bos_token,
                 "think_end_token": self.think_end_token,
+                "enable_thinking": self.enable_thinking,
                 "score_first_token_in_decode": self.score_first_token_in_decode,
             },
             "warmup": {"seed": self._warmup_seed, "requests": self._warmup_requests},

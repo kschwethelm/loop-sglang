@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from typing import Literal
 
@@ -12,7 +13,7 @@ from loopsgl.distributed import DistributedInfo
 from loopsgl.model_executor.config import EngineConfig
 from loopsgl.model_executor.model_runner import ModelRunner
 from loopsgl.models.looped.base import BaseLoopedModel
-from loopsgl.models.looped.config import OuroConfig
+from loopsgl.configs import OuroConfig
 from loopsgl.managers.schedule_batch import ScheduleBatch
 
 LoopCachePolicy = Literal["depth_indexed", "shared"]
@@ -130,11 +131,14 @@ def _check_ouro_loop_cache(policy: LoopCachePolicy, checkpoint: Path) -> None:
         )
         for buffer in buffers:
             assert torch.count_nonzero(buffer[0]) == 0
-        for name, weight in model_runner.model.state_dict().items():
+        model = model_runner.model
+        for name, param in model.named_parameters():
             if "layernorm" in name or name == "model.norm.weight":
-                weight.fill_(1)
+                param.fill_(1)
             else:
-                weight.mul_(0.05)
+                generator = torch.Generator(device=param.device)
+                generator.manual_seed(zlib.crc32(name.encode()))
+                param.normal_(0, 0.05, generator=generator)
         for buffer in buffers:
             buffer.zero_()
         model_runner.page_table[0, :8] = torch.arange(
