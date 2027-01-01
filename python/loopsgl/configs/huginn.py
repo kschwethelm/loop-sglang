@@ -39,7 +39,7 @@ class HuginnConfig(PretrainedConfig):
     num_coda_layers: int = 2
     # The default number of recurrent steps.
     loop_steps: int = 16
-    # How the recurrent state starts: "zero", or random with the standard deviation in init_values.
+    # How the checkpoint starts its recurrent state. Loop-SGLang always starts from zeros.
     state_init: str = "like-init"
     init_values: dict[str, float | int] | None = None
     # Training statistics of the recurrent depth.
@@ -68,5 +68,5 @@ class HuginnConfig(PretrainedConfig):
             != self.num_hidden_layers
         ):
             raise ValueError("Huginn prelude, core, and coda layers must sum to num_hidden_layers")
-        if self.init_values is None or not {"embed_scale", "std"} <= self.init_values.keys():
-            raise ValueError("Huginn init_values must define embed_scale and std")
+        if self.init_values is None or "embed_scale" not in self.init_values:
+            raise ValueError("Huginn init_values must define embed_scale")

@@ -19,7 +19,7 @@ CDB forms new batches between loop steps, allowing individual tokens to exit at 
 
 - **Efficient scheduling**: Full-depth CB and depth-adaptive CDB schedulers, including an optional C++ scheduler for CDB inspired by [LoopServe](https://arxiv.org/abs/2612.20507).
 - **Separate prefill and decode depths**: Configure different numbers of loop steps for prompt processing and token generation.
-- **Supported looped models**: All four [Ouro](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference) versions, [Huginn](https://huggingface.co/KristianS7/huginn-0125), and [Dory 1.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16).
+- **Supported looped models**: All four [Ouro](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference) versions, [Huginn](https://huggingface.co/KristianS7/huginn-0125), [Dory 1.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16), and [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) ([Base](https://huggingface.co/thinkingmachines/Inkling-2-Mini-Base), [varloop](https://huggingface.co/thinkingmachines/TML-d24-varloop-research)).
   For Ouro and Huginn, use our model forks: [forks on HF](https://huggingface.co/collections/KristianS7/looped-lm-serving-inference).
 - **Looped KV caches**: Depth-indexed, last-exited, and fully shared looped KV policies.
 - **Downstream task evaluation**: [lm-eval](https://github.com/eleutherai/lm-evaluation-harness) integration, including continuation likelihood with forced decoding needed for evaluating early exits and shared KV caches.
@@ -45,7 +45,7 @@ The default cache sizes target a single 80 GB H100.
 
 ## Quick Start
 
-> **⚠️ Platform Support**: Loop-SGLang currently supports **Linux only** (x86_64 and aarch64). Windows and macOS are not supported due to dependencies on Linux-specific CUDA kernels (`sgl-kernel`, `flashinfer`). We recommend using [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) on Windows or Docker for cross-platform compatibility.
+> **⚠️ Platform Support**: Loop-SGLang currently supports **Linux only** (x86_64 and aarch64). FlashAttention 3 (`sgl-fa3`) has only x86_64 wheels, so aarch64 uses the FlashInfer attention backend. Windows and macOS are not supported due to dependencies on Linux-specific CUDA kernels (`sglang-kernel`, `flashinfer`). We recommend using [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) on Windows or Docker for cross-platform compatibility.
 
 ### 1. Environment Setup
 
@@ -57,7 +57,7 @@ uv venv --python=3.12
 source .venv/bin/activate
 ```
 
-**Prerequisites**: Loop-SGLang relies on CUDA kernels that are JIT-compiled. Ensure you have the **NVIDIA CUDA Toolkit** installed and that its version matches your driver's version. You can check your driver's CUDA capability with `nvidia-smi`.
+**Prerequisites**: Loop-SGLang relies on CUDA kernels that are JIT-compiled. Ensure you have the **NVIDIA CUDA Toolkit 13** installed, since the PyTorch wheels are built for CUDA 13.4, and that your driver supports CUDA 13. You can check your driver's CUDA capability with `nvidia-smi`.
 
 ### 2. Installation
 
@@ -68,6 +68,13 @@ The Python package is `loopsgl`, and the CLI runs with `loopsgl serve`.
 git clone https://github.com/kschwethelm/loop-sglang.git
 cd loop-sglang && uv venv --python=3.12 && source .venv/bin/activate
 uv pip install -e .
+```
+
+Inkling 2 (Hopper / SM90 GPUs only) and FlashAttention 4 on Blackwell GPUs use the kernels of the `sglang` package, which is an optional extra.
+Install it with `uv` from the repository root, since `pyproject.toml` replaces SGLang's own dependency pins there.
+
+```bash
+uv pip install -e ".[sglang]"
 ```
 
 <details>

@@ -79,6 +79,10 @@ class EnvClassSingleton:
     # Scales the projected decode peak that admits an ignore_eos request; values
     # below 1 count as 1, which admits by the projection as is.
     DECODE_PROJECTION_HEADROOM = EnvFloat(1.0)
+    # Raise if Triton loads a kernel after the scheduler starts serving, to check that the
+    # startup loads every kernel variant.
+    CRASH_ON_TRITON_LOAD_AFTER_READY = EnvBool(False)
+    TRITON_SLOW_COMPILE_THRESHOLD_SECS = EnvFloat(1.0)
     ENABLE_NVTX = EnvBool(False)
     PYNCCL_MAX_BUFFER_SIZE = EnvMem(1024**3)
 

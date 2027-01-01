@@ -50,10 +50,13 @@ class BaseKVCachePool(ABC):
 class RetractionBackup:
     cpu_tensors: torch.Tensor
     cached_len: int
+    # The short-convolution states, for models that have them.
+    sconv_state: torch.Tensor | None = None
 
     @property
     def nbytes(self) -> int:
-        return self.cpu_tensors.numel() * self.cpu_tensors.element_size()
+        sconv_bytes = 0 if self.sconv_state is None else self.sconv_state.nbytes
+        return self.cpu_tensors.nbytes + sconv_bytes
 
 
 @dataclass(frozen=True)

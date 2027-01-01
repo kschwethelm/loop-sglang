@@ -16,11 +16,13 @@ from loopsgl.kvcache import (
 )
 from loopsgl.kvcache.advance import retire_window_rows
 from loopsgl.kvcache.allocator import BaseTokenToKVPoolAllocator, SWATokenToKVPoolAllocator
+from loopsgl.kvcache.hybrid_radix_cache import HybridRadixCache, HybridRadixCacheHandle
 from loopsgl.kvcache.last_exited import LastExitedKVCache
 from loopsgl.kvcache.no_prefix_cache import NoPrefixCache
+from loopsgl.kvcache.sconv_pool import SconvStatePool, sconv_track_interval
 from loopsgl.kvcache.swa_memory_pool import SWAKVPool
 from loopsgl.model_executor.sample import make_device_tensor
-from loopsgl.utils import div_ceil
+from loopsgl.utils import align_down, div_ceil
 
 
 class CacheManager:
@@ -34,6 +36,7 @@ class CacheManager:
         prefill_loop_steps: int | None = None,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator | None = None,
         sliding_window_size: int = -1,
+        sconv_state_pool: SconvStatePool | None = None,
     ) -> None:
         # Page 0 is reserved for padding; the allocator hands out page-aligned locations.
         device = page_table.device
@@ -44,15 +47,23 @@ class CacheManager:
         if token_to_kv_pool_allocator.size_full != num_pages * page_size:
             raise ValueError("The KV allocator does not match the page count.")
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.prefix_cache = create_prefix_cache(
-            device=device, disable_radix_cache=disable_radix_cache
-        )
         self.swa_allocator: SWATokenToKVPoolAllocator | None = None
         if isinstance(token_to_kv_pool_allocator, SWATokenToKVPoolAllocator):
-            # Window retirement assumes that no prefix tree shares the window's rows.
-            if not disable_radix_cache or sliding_window_size < 0:
-                raise ValueError("Hybrid SWA memory requires a sliding window and no radix cache.")
+            if sliding_window_size < 0:
+                raise ValueError("Hybrid SWA memory requires a sliding window.")
             self.swa_allocator = token_to_kv_pool_allocator
+        self.sconv_state_pool = sconv_state_pool
+        self.prefix_cache = create_prefix_cache(
+            device=device,
+            disable_radix_cache=disable_radix_cache,
+            swa_allocator=self.swa_allocator,
+            sconv_state_pool=sconv_state_pool,
+            sliding_window_size=sliding_window_size,
+        )
+        self.hybrid_cache = (
+            self.prefix_cache if isinstance(self.prefix_cache, HybridRadixCache) else None
+        )
+        self.sconv_track_interval = sconv_track_interval(page_size)
         self.sliding_window_size = sliding_window_size
         self.device = device
         self.num_pages = num_pages
@@ -63,10 +74,10 @@ class CacheManager:
         if self.version_pool is not None and prefill_loop_steps is None:
             self.prefill_loop_steps = self.version_pool.loop_steps
 
-    def match_req(self, req: Req) -> MatchResult:
+    def match_req(self, req: Req, max_len: int | None = None) -> MatchResult:
         input_len = req.input_len
         assert input_len > 0, "Input length must be greater than 0."
-        return self.prefix_cache.match_prefix(req.fill_ids[: input_len - 1])
+        return self.prefix_cache.match_prefix(req.fill_ids[: input_len - 1][:max_len])
 
     @property
     def available_size(self) -> int:
@@ -77,6 +88,18 @@ class CacheManager:
 
     def supports_prefix_sharing(self) -> bool:
         return not isinstance(self.prefix_cache, NoPrefixCache)
+
+    @property
+    def swa_available_size(self) -> int:
+        """Count SWA tokens that are free or that the prefix cache can give up."""
+        assert self.swa_allocator is not None
+        evictable = self.hybrid_cache.swa_size_info.evictable_size if self.hybrid_cache else 0
+        return self.swa_allocator.swa_available_size() + evictable
+
+    @property
+    def window_checkpoint_interval(self) -> int:
+        """Tokens that a request keeps behind its window for its latest state checkpoint."""
+        return self.sconv_track_interval if self.hybrid_cache is not None else 0
 
     @property
     def free_size(self) -> int:
@@ -155,26 +178,28 @@ class CacheManager:
         needed = self.new_pages_required(reqs) * self.page_size
         if self.swa_allocator is not None:
             self.evict_to_free_tokens(reqs, needed)
-            if needed > self.swa_allocator.swa_available_size():
+            if needed > self.swa_available_size:
                 return False
         return needed <= self.available_size
 
     def evict_to_free_tokens(self, reqs: Iterable[Req], num_tokens: int) -> None:
         """Retire the expired window rows of decoding requests while the SWA pool lacks num_tokens.
 
-        Without prefix sharing these rows are the only reclaimable SWA cache.
+        Unlocked rows of the prefix cache count as available. A request gives up its state
+        checkpoints, whose windows would otherwise stay.
         The guard is the decode branch of ScheduleBatch.maybe_evict_swa without its eviction
         interval: a request before its first decode batch may still have its prefill in
         flight, and the host length lags the token in flight.
         """
         allocator = self.swa_allocator
         assert allocator is not None
-        if allocator.swa_available_size() >= num_tokens:
+        if self.swa_available_size >= num_tokens:
             return
         allocator.free_group_begin()
         try:
             for req in reqs:
                 if req.decode_batch_idx >= 1:
+                    self._release_checkpoints(req)
                     self.retire_window(req, req.total_len - 1)
         finally:
             allocator.free_group_end()
@@ -187,13 +212,32 @@ class CacheManager:
         try:
             for req in pending_reqs:
                 if req.kv.holds_kv and req.inflight_middle_chunks == 0:
+                    self._release_checkpoints(req)
                     self.retire_window(req, req.kv.kv_committed_len)
         finally:
             allocator.free_group_end()
 
     def retire_window(self, req: Req, pre_len: int, *, eviction_interval: int = 1) -> None:
-        """Retire the window rows of a running request behind pre_len."""
+        """Retire the window rows of a running request behind pre_len.
+
+        The rows of a matched prefix are only unlocked: the prefix cache owns them.
+        """
         assert self.swa_allocator is not None
+        kv = req.kv
+        retain_floor = None
+        if kv.sconv_checkpoints:
+            retain_floor = kv.sconv_checkpoints[0][0] - self.sliding_window_size
+        handle = kv.cache_handle
+        if isinstance(handle, HybridRadixCacheHandle) and (
+            handle.swa_lock_start < handle.cached_len
+        ):
+            floor = pre_len - self.sliding_window_size
+            floor = floor if retain_floor is None else min(floor, retain_floor)
+            start = min(align_down(floor, self.page_size), handle.cached_len)
+            if start >= handle.swa_lock_start + eviction_interval or start == handle.cached_len:
+                kv.cache_handle = self.prefix_cache.release_window(handle, start)
+            if start < handle.cached_len:
+                return
         retire_window_rows(
             req,
             pre_len,
@@ -202,7 +246,36 @@ class CacheManager:
             req_to_token=self.page_table,
             token_to_kv_pool_allocator=self.swa_allocator,
             eviction_interval=eviction_interval,
+            retain_floor=retain_floor,
         )
+
+    def track_state(self, req: Req, seqlen: int, *, replace: bool = False) -> int | None:
+        """Return the slot for a state checkpoint after seqlen tokens, or None without any.
+
+        replace reuses the slot of the request's previous checkpoint: every forward that reads or
+        writes a slot runs in launch order.
+        """
+        assert self.hybrid_cache is not None and self.sconv_state_pool is not None
+        checkpoints = req.kv.sconv_checkpoints
+        if replace and checkpoints:
+            slot = checkpoints.pop()[1]
+        else:
+            slot = self.sconv_state_pool.alloc_slot()
+        if slot is None:
+            evicted = self.hybrid_cache.evict_state()
+            if evicted is None:
+                return None
+            self._free(evicted, full_only=True)
+            slot = self.sconv_state_pool.alloc_slot()
+            assert slot is not None
+        checkpoints.append((seqlen, slot))
+        return slot
+
+    def _release_checkpoints(self, req: Req) -> None:
+        for _, slot in req.kv.sconv_checkpoints:
+            assert self.sconv_state_pool is not None
+            self.sconv_state_pool.free_slot(slot)
+        req.kv.sconv_checkpoints.clear()
 
     def _free_req_range(
         self, req: Req, start: int, end: int, *, reclaimed_versions: int = 0
@@ -225,6 +298,7 @@ class CacheManager:
             req, handle.cached_len, allocated_len, reclaimed_versions=req.kv.reclaimed_versions
         )
         req.kv.reclaimed_versions = 0
+        self._release_checkpoints(req)
         self.unlock(handle)
 
     def allocate_paged(
@@ -303,6 +377,9 @@ class CacheManager:
         req.kv.kv_allocated_len = num_pages * self.page_size
 
     def cache_req(self, req: Req, *, finished: bool, insert_limit: int | None = None) -> None:
+        if self.hybrid_cache is not None:
+            self._cache_hybrid_req(req, finished=finished)
+            return
         # The old handle protects a tree-owned prefix; the request owns the remaining pages.
         # Insert only committed tokens and free duplicate pages already inserted by other requests.
         # Completion also frees the private tail through the page-aligned allocation boundary.
@@ -344,6 +421,41 @@ class CacheManager:
             req.kv.cache_handle = new_handle
             self.lock(new_handle)
 
+    def _cache_hybrid_req(self, req: Req, *, finished: bool) -> None:
+        """Insert the prefix up to each new state checkpoint, where requests can resume.
+
+        A checkpoint is only taken of launched tokens, which the request history already holds.
+        """
+        assert self.hybrid_cache is not None
+        kv = req.kv
+        token_ids = req.get_token_ids() if kv.sconv_checkpoints else None
+        for insert_len, slot in kv.sconv_checkpoints:
+            old_handle = kv.cache_handle
+            assert old_handle is not None
+            assert old_handle.cached_len < insert_len <= kv.kv_committed_len
+            page_indices = self.page_table[kv.req_pool_idx, :insert_len]
+            cached_len, new_handle = self.hybrid_cache.insert_prefix(
+                token_ids[:insert_len],
+                page_indices,
+                protected_len=old_handle.cached_len,
+                swa_evicted_seqlen=kv.swa_evicted_seqlen,
+                state_slot=slot,
+            )
+            self.unlock(old_handle)
+            self.lock(new_handle)
+            duplicate_indices = page_indices[old_handle.cached_len : cached_len]
+            if len(duplicate_indices) > 0:
+                # As in cache_req: the freed indices must not follow the remapped page table.
+                self._free(duplicate_indices.clone(), full_only=True)
+                duplicate_indices.copy_(
+                    new_handle.get_matched_indices()[old_handle.cached_len : cached_len]
+                )
+            kv.cache_handle = new_handle
+            kv.swa_evicted_seqlen = max(kv.swa_evicted_seqlen, insert_len)
+        kv.sconv_checkpoints.clear()
+        if finished:
+            self.release_req(req)
+
     def clear(self) -> None:
         """Evict all prefixes and return their pages to the pool when no requests own KV."""
         if (
@@ -351,7 +463,10 @@ class CacheManager:
             != self.num_pages * self.page_size
         ):
             raise RuntimeError("Cannot clear the KV cache while request pages are in use.")
-        self._free(self.prefix_cache.evict(self.prefix_cache.size_info.evictable_size))
+        self._free(
+            self.prefix_cache.evict(self.prefix_cache.size_info.evictable_size),
+            full_only=self.hybrid_cache is not None,
+        )
         self.check_integrity()
 
     def check_integrity(self) -> None:
@@ -366,13 +481,20 @@ class CacheManager:
             )
         if self.swa_allocator is not None:
             allocator = self.swa_allocator
-            if allocator.swa_available_size() != allocator.size_swa or bool(
-                allocator.full_to_swa_index_mapping[:-1].any()
+            cached = self.hybrid_cache.swa_size_info.total_size if self.hybrid_cache else 0
+            if (
+                allocator.swa_available_size() + cached != allocator.size_swa
+                or int(allocator.full_to_swa_index_mapping[:-1].count_nonzero()) != cached
             ):
                 raise RuntimeError(
                     "SWA integrity check failed:"
-                    f" {allocator.swa_available_size()} of {allocator.size_swa} SWA tokens free."
+                    f" {allocator.swa_available_size()} of {allocator.size_swa} SWA tokens free,"
+                    f" {cached} in the prefix cache."
                 )
+        if self.hybrid_cache is not None:
+            pool = self.hybrid_cache.state_pool
+            if len(pool.free_slots) + len(self.hybrid_cache.state_lru) != pool.num_checkpoints:
+                raise RuntimeError("Short-convolution state accounting failed.")
         if self.version_pool is not None:
             pool = self.version_pool
             expected = pool.num_kv_slots - 1 - cache_pages * pool.slots_per_token
@@ -421,10 +543,7 @@ class CacheManager:
         watermark_size = self._watermark_size(watermark)
         pool = self.version_pool
         if self.swa_allocator is not None:
-            if (
-                self._restore_swa_needed(req, reserved_size)
-                > self.swa_allocator.swa_available_size()
-            ):
+            if self._restore_swa_needed(req, reserved_size) > self.swa_available_size:
                 return False
         if pool is None:
             return logical_needed + reserved_size + watermark_size <= logical_available
@@ -443,7 +562,7 @@ class CacheManager:
             return
         if self.swa_allocator is not None:
             swa_needed = self._restore_swa_needed(req, reserved_size)
-            swa_available = self.swa_allocator.swa_available_size()
+            swa_available = self.swa_available_size
             if swa_needed > swa_available:
                 raise RuntimeError(
                     f"SWA KV cache exhausted restoring request {req.uid}: "
@@ -546,6 +665,12 @@ class CacheManager:
         self._evict(deficit)
         allocator = self.token_to_kv_pool_allocator
         need_size = needed_pages * self.page_size
+        if self.hybrid_cache is not None:
+            assert self.swa_allocator is not None
+            swa_size = need_size if swa_tail_len is None else swa_tail_len
+            swa_deficit = swa_size - self.swa_allocator.swa_available_size()
+            if swa_deficit > 0 and swa_size <= self.swa_available_size:
+                self._free(self.hybrid_cache.evict_swa(swa_deficit), full_only=True)
         if swa_tail_len is not None:
             assert self.swa_allocator is not None
             allocated = self.swa_allocator.alloc_swa_tail(need_size, swa_tail_len)
@@ -572,7 +697,7 @@ class CacheManager:
         if num_pages:
             evicted = self.prefix_cache.evict(num_pages * self.page_size)
             # Eviction must make capacity available to the next allocation immediately.
-            self._free(evicted)
+            self._free(evicted, full_only=self.hybrid_cache is not None)
 
     def make_available(self, num_pages: int) -> None:
         """Evict prefixes until the given number of available pages is free."""

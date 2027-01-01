@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 from torch import nn
 
@@ -37,6 +39,41 @@ def _prefill_attention(
     )
     out[:count].copy_(result)
     out[count:].zero_()
+
+
+@eager_on_graph()
+def _prefill_rel_bias_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel_bias: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    layer_id: int,
+    sliding_window_size: int = -1,
+) -> None:
+    """_prefill_attention with a relative position bias, which also returns the log-sum-exp."""
+    if is_prefill_graph_warmup():
+        out.zero_()
+        lse.zero_()
+        return
+    ctx = get_global_ctx()
+    batch = ctx.batch
+    count = batch.prefill_num_tokens
+    assert count is not None
+    result, result_lse = ctx.attn_backend.forward_rel_bias(
+        q[:count],
+        k[:count],
+        v[:count],
+        rel_bias[:count],
+        layer_id,
+        batch,
+        sliding_window_size=sliding_window_size,
+    )
+    out[:count].copy_(result)
+    out[count:].zero_()
+    lse[:count].copy_(result_lse)
+    lse[count:].zero_()
 
 
 class AttentionLayer(nn.Module):
@@ -89,3 +126,35 @@ class AttentionLayer(nn.Module):
                 q, k, v, layer_id, ctx.batch, sliding_window_size=self.sliding_window_size
             )
         return o.view(-1, self.qo_attn_dim)
+
+    def forward_rel_bias(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        rel_bias: torch.Tensor,
+        *,
+        cache_layer_id: int | None = None,
+        decode_epilogue: Callable[..., torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Attend with a relative position bias; see BaseAttnBackend.forward_rel_bias."""
+        ctx = get_global_ctx()
+        q = q.view(-1, self.num_qo_heads, self.head_dim)
+        layer_id = self.layer_id if cache_layer_id is None else cache_layer_id
+        if ctx.batch.prefill_num_tokens is not None:
+            o = torch.empty_like(q, dtype=torch.float32)
+            lse = q.new_empty(q.shape[:2], dtype=torch.float32)
+            _prefill_rel_bias_attention(
+                q, k, v, rel_bias, o, lse, layer_id, self.sliding_window_size
+            )
+            return o, lse
+        return ctx.attn_backend.forward_rel_bias(
+            q,
+            k,
+            v,
+            rel_bias,
+            layer_id,
+            ctx.batch,
+            sliding_window_size=self.sliding_window_size,
+            decode_epilogue=decode_epilogue,
+        )

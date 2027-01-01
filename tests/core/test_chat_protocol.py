@@ -39,6 +39,7 @@ def _chat(**server_options) -> OpenAIServingChat:
         allow_auto_truncate=False,
         enable_cache_report=False,
         get_default_sampling_params=dict,
+        hf_config=SimpleNamespace(architectures=[]),
     )
     for name, value in server_options.items():
         setattr(server_args, name, value)
@@ -689,6 +690,7 @@ class TestChatRequestRendering(unittest.TestCase):
             reasoning_parser=None,
             default_chat_template_kwargs=None,
             get_default_sampling_params=dict,
+            hf_config=SimpleNamespace(architectures=[]),
             model_config=SimpleNamespace(vocab_size=16),
             max_seq_len=128,
             trust_request_chat_template=False,

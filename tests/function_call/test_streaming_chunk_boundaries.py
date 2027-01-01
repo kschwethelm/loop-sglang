@@ -123,7 +123,23 @@ _QWEN3_CODER = Sample(
     special_tokens=("<tool_call>", "</tool_call>"),
 )
 
+# thinkingmachines/Inkling-2-Mini.
+_INKLING = Sample(
+    calls=tuple(
+        f"<|message_model|>{name}<|content_invoke_tool_json|>"
+        + json.dumps({"name": name, "args": args}, separators=(",", ":"))
+        + "<|end_message|>"
+        for name, args in EXPECTED_CALLS
+    ),
+    special_tokens=(
+        "<|message_model|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+    ),
+)
+
 SAMPLES = {
+    "inkling2": _INKLING,
     "qwen3_coder": _QWEN3_CODER,
 }
 

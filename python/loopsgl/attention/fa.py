@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Tuple
 
 import torch
 
 from loopsgl.core import ForwardBatch, get_global_ctx
+from loopsgl.kvcache.last_exited import LastExitedKVCache
 from loopsgl.kvcache.swa_memory_pool import SWAKVPool
 from loopsgl.utils import init_logger, is_sm100_supported
 
@@ -17,6 +19,10 @@ if TYPE_CHECKING:
     from loopsgl.models import ModelConfig
 
 logger = init_logger(__name__)
+
+# FA4 compiles a kernel per multiple of 8 query rows below this tile size if it adds a relative
+# position bias. A longer maximum length selects the kernel of long prompts for short ones too.
+FA4_REL_BIAS_MIN_SEQLEN_Q = 128
 
 
 @dataclass
@@ -40,6 +46,8 @@ class FAMetadata(BaseAttnMetadata):
     # Hybrid SWA memory: the page table and write locations of sliding-window layers.
     swa_page_table: torch.Tensor | None = None
     swa_out_loc: torch.Tensor | None = None
+    # FA4's launch state for a relative position bias, shared by the layers of one step.
+    rel_bias_prep_cache: dict = field(default_factory=dict)
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q[1 : 1 + bs] - 1
@@ -51,8 +59,11 @@ class FlashAttentionBackend(BaseAttnBackend):
         self.config = config
         self.kvcache = ctx.kv_cache
         self.page_size = ctx.page_size
-        self.core_start = getattr(self.kvcache, "core_start", 0)
-        self.core_end = getattr(self.kvcache, "core_end", 0)
+        self.last_exited_kv_pool = (
+            self.kvcache if isinstance(self.kvcache, LastExitedKVCache) else None
+        )
+        self.core_start = self.last_exited_kv_pool.core_start if self.last_exited_kv_pool else 0
+        self.core_end = self.last_exited_kv_pool.core_end if self.last_exited_kv_pool else 0
         self.capture: FACaptureData | None = None
         self.eager: BaseCaptureData | None = None
         self.max_graph_bs = 0
@@ -72,6 +83,7 @@ class FlashAttentionBackend(BaseAttnBackend):
         self.swa_eager_out: torch.Tensor | None = None
         self.swa_capture_table: torch.Tensor | None = None
         self.swa_capture_out: torch.Tensor | None = None
+        self.kv_cache_is_mxfp8 = self.kvcache.dtype == torch.float8_e4m3fn
         self.scale = config.head_dim**-0.5
         self.version = 4 if is_sm100_supported() else 3
         logger.info_rank0(f"Using FlashAttention backend: FA{self.version}")
@@ -88,18 +100,7 @@ class FlashAttentionBackend(BaseAttnBackend):
     ) -> torch.Tensor:
         metadata = batch.attn_metadata
         assert isinstance(metadata, FAMetadata)
-        out_loc, page_table = batch.out_loc, metadata.page_table
-        if hasattr(self.kvcache, "slot_map"):
-            core = self.core_start <= layer_id < self.core_end
-            locations = metadata.core_out_loc if core else metadata.fixed_out_loc
-            tables = metadata.core_page_table if core else metadata.fixed_page_table
-            assert locations is not None and tables is not None
-            group = self.kvcache.layer_groups[layer_id]
-            out_loc, page_table = locations[group], tables[group]
-        elif self.swa_kv_pool is not None and self.swa_kv_pool.is_swa_layer(layer_id):
-            assert metadata.swa_page_table is not None and metadata.swa_out_loc is not None
-            out_loc, page_table = metadata.swa_out_loc, metadata.swa_page_table
-        self.kvcache.store_kv(k, v, out_loc, layer_id)
+        page_table = self._store_kv(k, v, layer_id, batch)
         return _fa_sgl_impl(
             q=q,
             k_cache=self.kvcache.k_cache(layer_id),
@@ -113,6 +114,100 @@ class FlashAttentionBackend(BaseAttnBackend):
             version=self.version,
             window_size=(sliding_window_size, 0) if sliding_window_size >= 0 else (-1, -1),
         )
+
+    def forward_rel_bias(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        rel_bias: torch.Tensor,
+        layer_id: int,
+        batch: ForwardBatch,
+        *,
+        sliding_window_size: int = -1,
+        decode_epilogue: Callable[..., torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Use FA4 for prefill, and SGLang's relative-bias kernel for decode, on every GPU.
+
+        The decode kernel reads an MXFP8 cache directly, and FA4 a BF16 copy of it.
+        """
+        metadata = batch.attn_metadata
+        assert isinstance(metadata, FAMetadata)
+        page_table = self._store_kv(k, v, layer_id, batch)
+        k_cache, v_cache = self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id)
+        if batch.is_decode:
+            from sglang.kernels.ops.attention.inkling2_attn import rel_bias_partials
+
+            assert decode_epilogue is not None
+            k_scale, v_scale = (
+                self.kvcache.kv_scales(layer_id) if self.kv_cache_is_mxfp8 else (None, None)
+            )
+            return decode_epilogue(
+                *rel_bias_partials(
+                    q,
+                    k_cache,
+                    v_cache,
+                    page_table,
+                    metadata.cache_seqlens,
+                    rel_bias,
+                    self.scale,
+                    None,
+                    window_size_left=sliding_window_size if sliding_window_size >= 0 else None,
+                    verify=False,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                )
+            )
+        from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvcache
+
+        if self.kv_cache_is_mxfp8:
+            k_cache, v_cache = self.kvcache.dequantize(
+                layer_id,
+                page_table,
+                metadata.cache_seqlens,
+                metadata.cu_seqlens_q,
+                sliding_window_size,
+            )
+        output, lse, *_ = flash_attn_with_kvcache(
+            q=q.contiguous(),
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            cache_seqlens=metadata.cache_seqlens,
+            cu_seqlens_q=metadata.cu_seqlens_q,
+            cu_seqlens_k_new=metadata.cu_seqlens_k,
+            max_seqlen_q=max(metadata.max_seqlen_q, FA4_REL_BIAS_MIN_SEQLEN_Q),
+            softmax_scale=self.scale,
+            window_size=(sliding_window_size, 0) if sliding_window_size >= 0 else (-1, -1),
+            num_splits=1,
+            pack_gqa=False,
+            causal=True,
+            return_softmax_lse=True,
+            out=torch.empty(q.shape, dtype=torch.float32, device=q.device),
+            rel_bias=rel_bias,
+            rel_bias_prep_cache=metadata.rel_bias_prep_cache,
+        )
+        return output, lse.T
+
+    def _store_kv(
+        self, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: ForwardBatch
+    ) -> torch.Tensor:
+        """Write K and V at the layer's locations and return the page table to read them back."""
+        metadata = batch.attn_metadata
+        assert isinstance(metadata, FAMetadata)
+        out_loc, page_table = batch.out_loc, metadata.page_table
+        if self.last_exited_kv_pool is not None:
+            core = self.core_start <= layer_id < self.core_end
+            locations = metadata.core_out_loc if core else metadata.fixed_out_loc
+            tables = metadata.core_page_table if core else metadata.fixed_page_table
+            assert locations is not None and tables is not None
+            group = self.last_exited_kv_pool.layer_groups[layer_id]
+            out_loc, page_table = locations[group], tables[group]
+        elif self.swa_kv_pool is not None and self.swa_kv_pool.is_swa_layer(layer_id):
+            assert metadata.swa_page_table is not None and metadata.swa_out_loc is not None
+            out_loc, page_table = metadata.swa_out_loc, metadata.swa_page_table
+        self.kvcache.store_kv(k, v, out_loc, layer_id)
+        return page_table
 
     def prepare_core_metadata(self, batch: ForwardBatch, depths: int | torch.Tensor) -> None:
         metadata = batch.attn_metadata
@@ -171,13 +266,13 @@ class FlashAttentionBackend(BaseAttnBackend):
 
     def _attach_kv_buffers(self, batch: ForwardBatch, *, capture: bool) -> None:
         self._attach_swa_buffers(batch, capture=capture)
-        if not hasattr(self.kvcache, "slot_map"):
+        if self.last_exited_kv_pool is None:
             return
         metadata = batch.attn_metadata
         assert isinstance(metadata, FAMetadata)
         for kind, groups in (
-            ("core", self.kvcache.core_groups),
-            ("fixed", self.kvcache.fixed_groups),
+            ("core", self.last_exited_kv_pool.core_groups),
+            ("fixed", self.last_exited_kv_pool.fixed_groups),
         ):
             if not groups:
                 continue
@@ -249,10 +344,10 @@ class FlashAttentionBackend(BaseAttnBackend):
             self.swa_capture_out = torch.zeros(
                 max_bs, dtype=torch.int32, device=self.kvcache.device
             )
-        if hasattr(self.kvcache, "slot_map"):
+        if self.last_exited_kv_pool is not None:
             for kind, groups in (
-                ("core", self.kvcache.core_groups),
-                ("fixed", self.kvcache.fixed_groups),
+                ("core", self.last_exited_kv_pool.core_groups),
+                ("fixed", self.last_exited_kv_pool.fixed_groups),
             ):
                 setattr(
                     self,
@@ -317,13 +412,10 @@ def _fa_sgl_impl(
     pack_gqa: bool | None = None,  # Can be tuned for speed
     causal: bool = True,
 ) -> torch.Tensor:
-    try:
-        from sgl_kernel.flash_attn import flash_attn_with_kvcache
-    except ImportError as e:
-        raise ImportError(
-            "sgl_kernel.flash_attn is not found. Please install it with `pip install sgl-kernel`.\n"
-            "If you're sure it's correctly installed, try `apt update && apt install libnuma1`."
-        ) from e
+    if version == 4:
+        from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvcache
+    else:
+        from sgl_fa3 import flash_attn_with_kvcache
 
     return flash_attn_with_kvcache(  # type: ignore
         q=q,
@@ -341,5 +433,4 @@ def _fa_sgl_impl(
         num_splits=num_splits,
         pack_gqa=pack_gqa,
         causal=causal,
-        ver=version,  # TODO: support FA4 on blackwell
     )

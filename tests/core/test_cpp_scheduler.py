@@ -13,11 +13,6 @@ from loopsgl.managers.scheduler import run_scheduler_process
 from loopsgl.managers.scheduler_components.config import CDBConfig
 
 LOOP_STEPS = 4
-EOS_TOKENS = {
-    "ouro": [10, 53],
-    "huginn": [10, 53],
-    "dory": [7],
-}  # Tokens each random model generates now and then to exercise early EOS.
 MAX_ROUNDING_MARGIN = 0.5  # Largest logprob margin that bf16 rounding may overturn.
 
 
@@ -114,8 +109,11 @@ def test_cpp_scheduler_outputs(
     tiny_checkpoint: Callable[[str], Path],
 ) -> None:
     """Concurrent requests on the C++ scheduler match single requests on the Python scheduler."""
+    if model == "dory" and torch.cuda.get_device_capability()[0] == 8:
+        pytest.skip(
+            "C++ scheduler requires FlashAttention, whose sliding windows are wrong on SM8x"
+        )
     checkpoint = tiny_checkpoint(model)
-    eos_tokens = EOS_TOKENS[model]
     immediate = cpp_scheduler == "immediate"
     generator = torch.Generator().manual_seed(0)
 
@@ -143,13 +141,26 @@ def test_cpp_scheduler_outputs(
     references, _ = _generate(
         checkpoint,
         requests,
-        eos_tokens=eos_tokens,
+        eos_tokens=[],
         concurrent=False,
         cdb_config=CDBConfig(min_coda_batch_size=1, disable_lookahead_exit=immediate),
         loop_cache_policy=loop_cache_policy,
         retraction_mode="none",
         max_total_tokens=512,
     )
+    # Pick mid-sequence tokens from ignore_eos=False references so early EOS always triggers
+    # regardless of PyTorch RNG changes across versions.
+    eos_tokens = sorted({references[index]["token_ids"][4] for index in (1, 3)})
+    eos_set = set(eos_tokens)
+    for request, reference in zip(requests, references):
+        if request["sampling_params"]["ignore_eos"]:
+            continue
+        stop = next((i for i, tok in enumerate(reference["token_ids"]) if tok in eos_set), None)
+        if stop is not None:
+            reference["token_ids"] = reference["token_ids"][:stop]
+            meta = reference["meta_info"]
+            meta["decode_token_loop_steps"] = meta["decode_token_loop_steps"][:stop]
+            meta["output_top_logprobs"] = meta["output_top_logprobs"][: stop + 1]
     outputs, num_retractions = _generate(
         checkpoint,
         requests,

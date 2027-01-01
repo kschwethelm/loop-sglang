@@ -9,7 +9,7 @@ from loopsgl.managers.base_scheduler import BaseScheduler, ForwardInput
 from loopsgl.managers.scheduler_components.batch_result_processor import PendingBatchResult
 from loopsgl.managers.scheduler_components.config import SchedulerConfig
 from loopsgl.managers.scheduler_components.decode import DecodeManager
-from loopsgl.utils import init_logger
+from loopsgl.utils import init_logger, triton_load_watch
 
 if TYPE_CHECKING:
     import multiprocessing as mp
@@ -218,6 +218,9 @@ def run_scheduler_process(
             ready_sent = True
             if silent_output:
                 logging.disable(logging.INFO)
+            # From here on, a Triton kernel that loads is a first use while serving.
+            triton_load_watch.install()
+            triton_load_watch.mark_serving_started()
             try:
                 scheduler.event_loop()
             except KeyboardInterrupt:

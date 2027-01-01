@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Iterable, List, Sequence, Tuple
 
 from loopsgl.core import Req
 from loopsgl.env import ENV
+from loopsgl.kvcache.hybrid_radix_cache import HybridRadixCacheHandle
 from loopsgl.kvcache.prefill_budget import (
     DecodeProjection,
     DecodingRequest,
@@ -231,7 +232,7 @@ class PrefillAdder:
         if not self.memory_budget.has_capacity():
             return False
         swa_allocator = self.cache_manager.swa_allocator
-        return swa_allocator is None or swa_allocator.swa_available_size() - self.swa_offset > 0
+        return swa_allocator is None or self.cache_manager.swa_available_size > self.swa_offset
 
     def check_restore(self, req: Req) -> bool:
         """Whether this admission readmits a retracted request whose KV is offloaded.
@@ -267,7 +268,8 @@ class PrefillAdder:
         return estimate_swa_kv_tokens(
             extend_input_len,
             max_new_tokens,
-            sliding_window_size=self.cache_manager.sliding_window_size,
+            sliding_window_size=self.cache_manager.sliding_window_size
+            + self.cache_manager.window_checkpoint_interval,
             page_size=self.cache_manager.page_size,
             allocation_limit=chunk_limit,
         )
@@ -282,7 +284,7 @@ class PrefillAdder:
         # The whole remaining extend is priced; chunk_limit bounds its allocated part.
         extend_input_len = div_ceil(req.input_len - cached_len, page_size) * page_size
         needed = self.swa_tokens(extend_input_len, self._swa_new_tokens(req), chunk_limit)
-        remaining_window_tokens = swa_allocator.swa_available_size() - self.swa_offset
+        remaining_window_tokens = self.cache_manager.swa_available_size - self.swa_offset
         if needed < remaining_window_tokens:
             return True, chunk_limit
         # Only permanent shortfalls may shrink a chunk. Transient pressure waits
@@ -309,17 +311,34 @@ class PrefillAdder:
         # Window eviction before allocation frees the older rows, so only this chunk's
         # rows need to fit, as in SGLang's SWAPrefillBudget.available_chunk_tokens.
         remain_len = req.input_len - req.kv.kv_committed_len
-        available = swa_allocator.swa_available_size() - self.swa_offset
+        available = self.cache_manager.swa_available_size - self.swa_offset
         available -= self.cache_manager.page_size
         chunk_limit = remain_len if self.chunk_budget is None else self.chunk_budget
         return max(0, min(chunk_limit, available))
 
-    def _try_allocate_one(self, req: Req) -> Tuple[BaseCacheHandle, int] | None:
+    def _branch_chunk_limit(self, req: Req, full_hit_len: int, cached_len: int) -> int | None:
+        """End the first chunk where other prompts branched off, if no state is cached there.
+
+        The prefill repeats the tokens up to the branch once and leaves a checkpoint, as in
+        SGLang's _mamba_branch_cut.
+        """
+        if self.chunk_budget is None:
+            return None  # without chunked prefill
+        page_size = self.cache_manager.page_size
+        if full_hit_len <= cached_len or req.input_len - full_hit_len < page_size:
+            return None
+        return full_hit_len - cached_len
+
+    def _try_allocate_one(
+        self, req: Req, use_prefix_cache: bool = True
+    ) -> Tuple[BaseCacheHandle, int, int | None] | None:
         if self.table_manager.available_size == 0:
             return None
 
         # TODO: consider host cache match case
-        handle = self.cache_manager.match_req(req).cuda_handle
+        handle = self.cache_manager.match_req(
+            req, max_len=None if use_prefix_cache else 0
+        ).cuda_handle
         cached_len = handle.cached_len
         if (
             self.chunk_budget is None
@@ -338,6 +357,17 @@ class PrefillAdder:
         ):
             return None
         self.cache_manager.lock(handle)
+        # Locked window rows no longer count as available.
+        try:
+            fits, chunk_limit = self._swa_chunk_limit(req, cached_len)
+        except RuntimeError:
+            self.cache_manager.unlock(handle)
+            if cached_len > 0:
+                # The cached window and the request's own do not fit together, so compute both.
+                return self._try_allocate_one(req, use_prefix_cache=False)
+            raise
+        if not fits:
+            return self.cache_manager.unlock(handle)
         if not self.has_running_reqs:
             try:
                 self.cache_manager.check_capacity(needed_pages, is_prefill=True)
@@ -359,8 +389,14 @@ class PrefillAdder:
             page_entry = self.table_manager.page_table[table_idx][:cached_len]
             device_ids.copy_(req.fill_ids[:cached_len].pin_memory(), non_blocking=True)
             page_entry.copy_(handle.get_matched_indices())
+        if isinstance(handle, HybridRadixCacheHandle):
+            req.kv.swa_evicted_seqlen = cached_len
+            req.kv.sconv_restore_slot = handle.node.state_slot
+            branch_limit = self._branch_chunk_limit(req, handle.full_hit_len, cached_len)
+            if branch_limit is not None:
+                chunk_limit = min(branch_limit, chunk_limit or branch_limit)
 
-        return handle, table_idx
+        return handle, table_idx, chunk_limit
 
     def _add_one_req(
         self,
@@ -450,12 +486,8 @@ class PrefillAdder:
 
         if self.no_token:
             return None
-        # Hybrid SWA memory runs without prefix reuse, so a new request starts at zero.
-        fits, chunk_limit = self._swa_chunk_limit(req, 0)
-        if not fits:
-            return None
         if resource := self._try_allocate_one(req):
-            cache_handle, table_idx = resource
+            cache_handle, table_idx, chunk_limit = resource
             self.log_hit_tokens += cache_handle.cached_len
             # Only calculate cached_tokens once: a retracted request may match its own prefix.
             if req.retraction_count == 0:

@@ -121,12 +121,12 @@ class SchedulerConfig(EngineConfig):
             threshold = min(self.min_free_slots_delay, self.max_running_req)
             object.__setattr__(self, "min_free_slots_delay", threshold if threshold > 1 else None)
 
-    def hybrid_swa_unsupported_reason(self) -> str | None:
+    def hybrid_swa_unsupported_reason(self, has_sconv_state: bool = False) -> str | None:
         if self.scheduler == "cdb":
             return "CDB"
-        if not self.disable_radix_cache:
+        if not self.disable_radix_cache and not has_sconv_state:
             return "the radix cache; pass --disable-radix-cache to enable it"
-        return super().hybrid_swa_unsupported_reason()
+        return super().hybrid_swa_unsupported_reason(has_sconv_state)
 
     @property
     def zmq_backend_addr(self) -> str:

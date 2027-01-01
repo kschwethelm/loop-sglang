@@ -3,9 +3,8 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/model_loader/loader.py
 # Global context: the loaders take an EngineConfig, where SGLang passes ModelConfig, LoadConfig and
 # DeviceConfig, and models are built from Loop-SGLang's ModelConfig.
-# Removed features: load formats other than safetensors and dummy weights, quantization configs
-# (checkpoints with a quantization_config are rejected), remote, sharded and layered loading,
-# draft models and model downloads ahead of loading.
+# Removed features: load formats other than safetensors and dummy weights, remote, sharded and
+# layered loading, draft models and model downloads ahead of loading.
 # DefaultModelLoader raises for parameters the checkpoint leaves unloaded, as vLLM's
 # DefaultModelLoader.load_weights does (vllm/model_executor/model_loader/default_loader.py).
 
@@ -13,7 +12,7 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -23,6 +22,7 @@ from loopsgl.utils import init_logger
 
 from .utils import set_default_torch_dtype
 from .weight_utils import (
+    get_quant_config,
     get_safetensors_files,
     initialize_dummy_weights,
     safetensors_weights_iterator,
@@ -35,24 +35,14 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def reject_quantized(hf_config: Any) -> None:
-    """Fail on checkpoints that declare a quantization_config, which no layer supports yet."""
-    configs = [hf_config, getattr(hf_config, "text_config", None)]
-    for config in configs:
-        if config is not None and getattr(config, "quantization_config", None) is not None:
-            raise NotImplementedError(
-                "Quantized checkpoints are not supported: the model config defines "
-                "quantization_config."
-            )
-
-
 def _initialize_model(engine_config: EngineConfig) -> BaseLLMModel:
     """Initialize a model with the given configurations."""
     model_config = engine_config.model_config
     if not model_config.architectures:
         raise ValueError("The model config does not define architectures")
     model_class = get_model_class(model_config.architectures[0])
-    return model_class(model_config, quant_config=None, prefix="")
+    quant_config = get_quant_config(engine_config.model_path, engine_config.hf_config)
+    return model_class(model_config, quant_config=quant_config, prefix="")
 
 
 def _post_load_weights(model: nn.Module) -> None:
@@ -78,7 +68,6 @@ class BaseModelLoader(ABC):
         raise NotImplementedError
 
     def load_model(self, *, engine_config: EngineConfig) -> BaseLLMModel:
-        reject_quantized(engine_config.hf_config)
         device = torch.device("cuda", torch.cuda.current_device())
         torch.cuda.reset_peak_memory_stats(device)
         start = time.perf_counter()

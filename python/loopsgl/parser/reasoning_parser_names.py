@@ -7,5 +7,6 @@
 """
 
 REASONING_PARSER_NAMES = [
+    "inkling",
     "nemotron_3",
 ]

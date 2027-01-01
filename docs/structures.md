@@ -47,7 +47,7 @@ Here is a breakdown of the modules for developers:
   `loopsgl.layers.quantization` holds the unquantized methods and the base classes for quantization methods.
 - `loopsgl.runtime_context`: Provides `get_parallel()`, SGLang's view of the tensor-parallel ranks and sizes that ported layers read.
 - `loopsgl.model_loader`: Builds a model on the GPU and fills its weights, from safetensors checkpoints read on the CPU or with dummy values.
-- `loopsgl.models`: Implements LLM models, including Qwen3, Qwen3-MoE and the looped models Ouro, Huginn and Dory.
+- `loopsgl.models`: Implements LLM models, including Qwen3, Qwen3-MoE and the looped models Ouro, Huginn, Dory and Inkling 2 Mini.
   Each model's `load_weights` maps checkpoint names to its parameters and calls their `weight_loader`s.
 - `loopsgl.attention`: Provides interface of attention Backends and implements backends of `flashattention` and `flashinfer`.
   They are called by `AttentionLayer` and use metadata stored in `Context`.

@@ -1,32 +1,94 @@
 # Adapted from SGLang v0.5.20: python/sglang/srt/model_loader/weight_utils.py.
 # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/model_loader/weight_utils.py
-# Removed features: formats other than safetensors, index-file filtering, prefetching, mmap
-# options, quantization configs and scale remapping.
+# Removed features: formats other than safetensors, prefetching, mmap options, quantization
+# configs other than hf_quant_config.json, and scale remapping.
 
 """Utilities for downloading and initializing model weights."""
 
 import glob
+import json
 import os
 from collections.abc import Generator
+from typing import Any
 
 import safetensors
 import torch
 from tqdm import tqdm
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from loopsgl.distributed import get_tp_info
+from loopsgl.layers.quantization import QuantizationConfig, get_quantization_config
 from loopsgl.utils.hf_transformers import download_from_hf
 
 
-def get_safetensors_files(model_path: str) -> list[str]:
-    """Download the model if needed and list its safetensors files.
+def get_quant_config(model_path: str, hf_config: Any) -> QuantizationConfig | None:
+    """Read the quantization config that a checkpoint stores in hf_quant_config.json.
 
-    A consolidated.safetensors file duplicates the sharded files when both exist, so it is skipped.
+    The file takes precedence over quantization_config in config.json, which names only the
+    overall format. Checkpoints with any other quantization are rejected.
     """
-    model_folder = download_from_hf(model_path, allow_patterns=["*.safetensors"])
+    model_folder = download_from_hf(model_path, allow_patterns=["hf_quant_config.json"])
+    quant_config_file = os.path.join(model_folder, "hf_quant_config.json")
+    if os.path.isfile(quant_config_file):
+        with open(quant_config_file) as f:
+            config = json.load(f)
+        quant_method = config.get("quant_method")
+        if quant_method is None:
+            raise NotImplementedError(f"{quant_config_file} does not define a quant_method")
+        return get_quantization_config(quant_method).from_config(config)
+    for config in (hf_config, getattr(hf_config, "text_config", None)):
+        if config is not None and getattr(config, "quantization_config", None) is not None:
+            raise NotImplementedError(
+                "Quantized checkpoints are only supported with an hf_quant_config.json: "
+                "the model config defines quantization_config."
+            )
+    return None
+
+
+# For models like Mistral-7B-v0.3, there are both sharded
+# safetensors files and a consolidated safetensors file.
+# Passing both of these to the weight loader functionality breaks.
+# So, we use the index_file to
+# look up which safetensors files should be used.
+def filter_duplicate_safetensors_files(
+    hf_weights_files: list[str], hf_folder: str, index_file: str
+) -> list[str]:
+    # model.safetensors.index.json is a mapping from keys in the
+    # torch state_dict to safetensors file holding that weight.
+    index_file_name = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_file_name):
+        if len(hf_weights_files) > 1:
+            return [
+                f for f in hf_weights_files if os.path.basename(f) != "consolidated.safetensors"
+            ]
+        return hf_weights_files
+
+    # Iterate through the weight_map (weight_name: safetensors files)
+    # to identify weights that we should use.
+    with open(index_file_name) as f:
+        weight_map = json.load(f)["weight_map"]
+    weight_files_in_index = {os.path.join(hf_folder, name) for name in weight_map.values()}
+    # Fail fast if the index references shard files that are not on disk (e.g. an
+    # incomplete or interrupted download).
+    missing_files = sorted(f for f in weight_files_in_index if not os.path.isfile(f))
+    if missing_files:
+        raise RuntimeError(
+            f"{index_file} references {len(missing_files)} shard file(s) missing "
+            f"from {hf_folder} (incomplete download?): "
+            f"{[os.path.basename(f) for f in missing_files]}"
+        )
+    # Filter out any fields that are not found in the index file.
+    return [f for f in hf_weights_files if f in weight_files_in_index]
+
+
+def get_safetensors_files(model_path: str) -> list[str]:
+    """Download the model if needed and list the safetensors files that hold its weights."""
+    model_folder = download_from_hf(
+        model_path, allow_patterns=["*.safetensors", SAFE_WEIGHTS_INDEX_NAME]
+    )
     files = sorted(glob.glob(os.path.join(model_folder, "*.safetensors")))
-    if len(files) > 1:
-        files = [f for f in files if os.path.basename(f) != "consolidated.safetensors"]
+    files = filter_duplicate_safetensors_files(files, model_folder, SAFE_WEIGHTS_INDEX_NAME)
     if not files:
         raise RuntimeError(f"Cannot find any safetensors files for model {model_path}")
     return files
@@ -81,7 +143,15 @@ def initialize_dummy_weights(
     the parameter's number of elements and its data type.
     """
     for param in model.state_dict().values():
-        if torch.is_floating_point(param):
+        if param.dtype == torch.uint8:
+            # Packed FP4 values and UE8M0 block scales, where 127 is 2**0.
+            param.fill_(127)
+        elif torch.is_floating_point(param):
             generator = torch.Generator(device=param.data.device)
             generator.manual_seed(seed)
-            param.uniform_(low, high, generator=generator)
+            if torch.finfo(param.dtype).bits < 16:
+                # uniform_ doesn't support < 16-bit datatypes (FP8)
+                tmp_param = param.data.to(torch.float16).uniform_(low, high, generator=generator)
+                param.data.copy_(tmp_param.to(param.dtype))
+            else:
+                param.uniform_(low, high, generator=generator)

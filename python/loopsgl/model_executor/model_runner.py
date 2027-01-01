@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from functools import partial
 from typing import Any, NamedTuple, Tuple
 
 import torch
@@ -10,6 +11,8 @@ from loopsgl.attention.selector import select_attention_backend
 from loopsgl.core import Context, ForwardBatch, Req, SamplingParams, set_global_ctx
 from loopsgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
 from loopsgl.kvcache import create_kvcache_pool, create_token_to_kv_pool_allocator
+from loopsgl.kvcache.mha_pool import MHAKVCacheMXFP8
+from loopsgl.kvcache.sconv_pool import SconvStatePool, sconv_track_interval
 from loopsgl.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from loopsgl.model_loader import get_model
 from loopsgl.models.looped.base import BaseLoopedModel
@@ -22,6 +25,9 @@ from .prefill_graph import PrefillGraphRunner
 from .sample import BatchSamplingArgs, Sampler
 
 logger = init_logger(__name__)
+
+# As in SGLang's kv_cache_configurator.py.
+MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO = 3
 
 
 class ForwardOutput(NamedTuple):
@@ -72,6 +78,7 @@ class ModelRunner:
         if config.model_config.is_moe:
             self.ctx.moe_backend = self.moe_backend = create_moe_backend(config.moe_backend)
         self._init_hybrid_swa(config)
+        self._init_sconv_states(config)
         self._init_runtime_buffers(config, init_free_memory)
         self.prefill_graph_runner = PrefillGraphRunner(
             model=self.model,
@@ -105,6 +112,7 @@ class ModelRunner:
             page_size=config.page_size,
             device=self.device,
             dtype=self.dtype,
+            kv_cache_dtype=config.kv_cache_dtype,
             **pool_kwargs,
         )
         self.token_to_kv_pool_allocator = create_token_to_kv_pool_allocator(
@@ -125,6 +133,12 @@ class ModelRunner:
         self.ctx.attn_backend = self.attn_backend = create_attention_backend(
             config.attention_backend, config.model_config
         )
+        if self.sconv_state_pool is not None:
+            from loopsgl.attention.inkling_sconv_backend import ShortConvHybridAttnBackend
+
+            self.ctx.attn_backend = self.attn_backend = ShortConvHybridAttnBackend(
+                self.attn_backend, self.sconv_state_pool
+            )
 
         # ======================= Sampler initialization ========================
         self.sampler = Sampler(self.device, config.model_config.vocab_size)
@@ -168,7 +182,7 @@ class ModelRunner:
             or not isinstance(model, BaseLoopedModel)
         ):
             return
-        if reason := config.hybrid_swa_unsupported_reason():
+        if reason := config.hybrid_swa_unsupported_reason(config.model_config.has_sconv_state):
             logger.info_rank0(f"Disable hybrid SWA memory: it does not support {reason}.")
             return
         swa_ids, full_ids = model.get_hybrid_layer_ids()
@@ -185,6 +199,39 @@ class ModelRunner:
             return
         self.is_hybrid_swa = True
         self.swa_attention_layer_ids, self.full_attention_layer_ids = swa_ids, full_ids
+
+    def _init_sconv_states(self, config: EngineConfig) -> None:
+        """Allocate the short-convolution states before computing the KV memory budget."""
+        self.sconv_state_pool: SconvStatePool | None = None
+        if not config.model_config.has_sconv_state:
+            return
+        disable_radix_cache = getattr(config, "disable_radix_cache", True)
+        if not disable_radix_cache and not self.is_hybrid_swa:
+            _override(config, "disable_radix_cache", True)
+            disable_radix_cache = True
+            logger.info_rank0(
+                "Disabled the radix cache: for short convolutions it requires hybrid SWA memory."
+            )
+        self.ctx.sconv_state_pool = self.sconv_state_pool = SconvStatePool(
+            num_layers=self.num_kv_layers,
+            max_running_req=config.max_running_req,
+            kernel_size=self.model.model.sconv_kernel_size,
+            dims=self.model.model.sconv_state_dims(),
+            dtype=self.dtype,
+            device=self.device,
+            num_checkpoints=0 if disable_radix_cache else self._num_sconv_checkpoints(config),
+        )
+        logger.info_rank0(
+            f"Short-convolution states: {mem_GB(self.sconv_state_pool.nbytes)}, "
+            f"{self.sconv_state_pool.num_checkpoints} prefix-cache checkpoints"
+        )
+
+    @staticmethod
+    def _num_sconv_checkpoints(config: EngineConfig) -> int:
+        """Size the checkpoints for running requests and cached prefixes, as SGLang does."""
+        if config.max_mamba_cache_size is not None:
+            return config.max_mamba_cache_size
+        return MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO * config.max_running_req
 
     def _init_runtime_buffers(self, config: EngineConfig, free_memory: int) -> None:
         """Allocate model execution state before computing the KV memory budget."""
@@ -220,26 +267,34 @@ class ModelRunner:
             assert tp_cpu_group is not None
         return tp_cpu_group
 
+    def _kv_row_bytes(self, config: EngineConfig) -> Tuple[int, int]:
+        """The bytes per token of K and V in one layer, and in the BF16 workspace that the layers
+        of an MXFP8 pool share."""
+        model = config.model_config
+        heads = div_even(model.num_kv_heads, config.tp_info.size, allow_replicate=True)
+        row_bytes = 2 * heads * model.head_dim * self.dtype.itemsize
+        if config.kv_cache_dtype == "mxfp8":
+            return MHAKVCacheMXFP8.row_bytes(heads, model.head_dim), row_bytes
+        return row_bytes, 0
+
+    def _hybrid_swa_row_bytes(self, row_bytes: int, workspace_row_bytes: int) -> Tuple[int, int]:
+        """The bytes per token of the full and the SWA pool, each with its own workspace."""
+        full, swa = len(self.full_attention_layer_ids), len(self.swa_attention_layer_ids)
+        return (
+            full * row_bytes + bool(full) * workspace_row_bytes,
+            swa * row_bytes + bool(swa) * workspace_row_bytes,
+        )
+
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
         new_free_memory = self._sync_get_memory()[0]
         full_depth_layers = self.num_kv_layers
-        cache_per_page = (
-            2  # key + value
-            * config.model_config.head_dim
-            * div_even(config.model_config.num_kv_heads, config.tp_info.size, allow_replicate=True)
-            * config.page_size
-            * self.dtype.itemsize
-            * self.num_kv_layers
-        )
+        row_bytes, workspace_row_bytes = self._kv_row_bytes(config)
+        cache_per_page = config.page_size * (row_bytes * self.num_kv_layers + workspace_row_bytes)
         if self.is_hybrid_swa:
             # Bytes per full-pool token, with the SWA pool scaled by its ratio, as in SGLang.
-            per_layer_page = cache_per_page // self.num_kv_layers
+            full_row, swa_row = self._hybrid_swa_row_bytes(row_bytes, workspace_row_bytes)
             cache_per_page = int(
-                per_layer_page
-                * (
-                    len(self.full_attention_layer_ids)
-                    + config.swa_full_tokens_ratio * len(self.swa_attention_layer_ids)
-                )
+                config.page_size * (full_row + config.swa_full_tokens_ratio * swa_row)
             )
         if config.loop_cache_policy == "last_exited":
             assert isinstance(self.model.model, BaseLoopedModel)
@@ -280,25 +335,22 @@ class ModelRunner:
         page_size = config.page_size
         full_tokens = num_pages * page_size
         swa_tokens = int(full_tokens * config.swa_full_tokens_ratio) // page_size * page_size
-        # Prefill charges up to a window plus a page of SWA rows per request.
-        if self.sliding_window_size + page_size >= swa_tokens:
+        # Prefill charges up to a window plus a page of SWA rows per request, the rows that the
+        # prefix cache keeps for the latest state checkpoint, and at least a page for its chunk.
+        window = self.sliding_window_size
+        if self.sconv_state_pool is not None and self.sconv_state_pool.num_checkpoints:
+            window += sconv_track_interval(page_size)
+        window = div_ceil(window, page_size) * page_size
+        if window + 2 * page_size > swa_tokens:
             raise ValueError(
                 f"SWA pool ({swa_tokens} tokens) cannot hold even one request: "
-                f"the prefill admission floor is sliding_window_size "
-                f"({self.sliding_window_size}) + page_size ({page_size}). "
+                f"the prefill admission floor is the window ({window}) + "
+                f"two pages ({2 * page_size}). "
                 f"Increase --swa-full-tokens-ratio or the total KV budget."
             )
         self.num_swa_pages = swa_tokens // page_size
-        row_bytes = (
-            2
-            * config.model_config.head_dim
-            * div_even(config.model_config.num_kv_heads, config.tp_info.size, allow_replicate=True)
-            * self.dtype.itemsize
-        )
-        real_kv_size = row_bytes * (
-            (full_tokens + page_size) * len(self.full_attention_layer_ids)
-            + (swa_tokens + page_size) * len(self.swa_attention_layer_ids)
-        )
+        full_row, swa_row = self._hybrid_swa_row_bytes(*self._kv_row_bytes(config))
+        real_kv_size = (full_tokens + page_size) * full_row + (swa_tokens + page_size) * swa_row
         logger.info(
             f"Use sliding window memory pool. full_layer_tokens={full_tokens}, "
             f"swa_layer_tokens={swa_tokens}, K + V = {mem_GB(real_kv_size)}"
@@ -328,7 +380,10 @@ class ModelRunner:
 
     def forward_batch(self, batch: ForwardBatch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
+        checkpoints = batch.sconv_checkpoints
         with profile_range("cb.compute.prefill" if batch.is_prefill else "cb.compute.decode"):
+            if checkpoints is not None:
+                self.sconv_state_pool.copy_slots(checkpoints.restore_src, checkpoints.restore_dst)
             if args.needs_logprobs_or_trace:
                 logits, scores = self._forward_with_logprobs(batch, args)
                 next_tokens_gpu = self._sample_with_trace(logits[: batch.size], args, batch)
@@ -339,6 +394,8 @@ class ModelRunner:
                 logits = self._forward_logits(batch)
                 next_tokens_gpu = self._sample_logits(logits[: batch.size], args, batch)
                 scores = None
+            if checkpoints is not None:
+                self.sconv_state_pool.copy_slots(checkpoints.decode_src, checkpoints.decode_dst)
             next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
             host_scores = scores.copy_to_cpu() if scores is not None else None
             copy_done_event = torch.cuda.Event()
@@ -404,15 +461,35 @@ def _align_up_32(num: int) -> int:
     return (num + 31) // 32 * 32
 
 
-def _adjust_config(config: EngineConfig) -> None:
-    def override(attr: str, value: Any) -> None:  # this is dangerous, use with caution
-        object.__setattr__(config, attr, value)
+def _override(config: EngineConfig, attr: str, value: Any) -> None:
+    object.__setattr__(config, attr, value)  # this is dangerous, use with caution
 
+
+def _check_mxfp8_kv_cache(config: EngineConfig) -> None:
+    """Accept an MXFP8 KV cache where SGLang does on Hopper: its decode kernel is Inkling 2's."""
+    if config.kv_cache_dtype != "mxfp8":
+        return
+    if torch.cuda.get_device_capability(config.tp_info.rank)[0] != 9:
+        raise ValueError("--kv-cache-dtype mxfp8 requires an SM90 (Hopper) GPU.")
+    if not config.model_config.has_relative_attention:
+        raise ValueError("--kv-cache-dtype mxfp8 supports only Inkling 2 models.")
+    if config.loop_cache_policy == "last_exited":
+        raise ValueError("--kv-cache-dtype mxfp8 does not support last-exited KV.")
+    if config.page_size != MHAKVCacheMXFP8.PAGE_SIZE or config.dtype != torch.bfloat16:
+        raise ValueError(
+            f"--kv-cache-dtype mxfp8 requires --page-size {MHAKVCacheMXFP8.PAGE_SIZE} and "
+            "--dtype bfloat16."
+        )
+
+
+def _adjust_config(config: EngineConfig) -> None:
+    override = partial(_override, config)
     backend, page_size = select_attention_backend(config)
     override("attention_backend", backend)
     if page_size != config.page_size:
         override("page_size", page_size)
         logger.info_rank0(f"Auto-selected page size: {page_size}")
+    _check_mxfp8_kv_cache(config)
 
     if config.model_config.is_moe and config.moe_backend == "auto":
         override("moe_backend", "fused")

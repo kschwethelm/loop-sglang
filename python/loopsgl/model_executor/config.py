@@ -31,6 +31,7 @@ class EngineConfig:
     cuda_graph_bs_prefill: List[int] | None = None
     cuda_graph_max_bs_prefill: int | None = None
     page_size: int = 1
+    kv_cache_dtype: Literal["auto", "mxfp8"] = "auto"
     memory_ratio: float = 0.9
     distributed_timeout: float = 60.0
     nccl_port: int | None = None
@@ -44,6 +45,8 @@ class EngineConfig:
     # SGLang's hybrid SWA memory: sliding-window layers keep their KV in a smaller pool.
     swa_full_tokens_ratio: float = 0.8
     disable_hybrid_swa_memory: bool = False
+    # Checkpoints of the short-convolution states that the prefix cache can hold.
+    max_mamba_cache_size: int | None = None
 
     def __post_init__(self) -> None:
         if self.loop_cache_policy is None:
@@ -53,6 +56,10 @@ class EngineConfig:
             raise ValueError("max_total_tokens must be at least page_size.")
         if not 0 < self.swa_full_tokens_ratio <= 1.0:
             raise ValueError("--swa-full-tokens-ratio should be in range (0, 1.0].")
+        if self.max_mamba_cache_size is not None and self.max_mamba_cache_size < 1:
+            raise ValueError("max_mamba_cache_size must be positive.")
+        if self.kv_cache_dtype not in {"auto", "mxfp8"}:
+            raise ValueError("kv_cache_dtype must be 'auto' or 'mxfp8'.")
         if self.cuda_graph_backend_prefill not in {"breakable", "disabled"}:
             raise ValueError("cuda_graph_backend_prefill must be 'breakable' or 'disabled'.")
         if self.cuda_graph_max_bs_prefill is not None and self.cuda_graph_max_bs_prefill < 1:
@@ -86,8 +93,11 @@ class EngineConfig:
 
         return ModelConfig.from_hf(self.hf_config, loop_params=self.loop_params)
 
-    def hybrid_swa_unsupported_reason(self) -> str | None:
-        """Name the setting that keeps sliding-window layers in the full KV pool, if any."""
+    def hybrid_swa_unsupported_reason(self, has_sconv_state: bool = False) -> str | None:
+        """Name the setting that keeps sliding-window layers in the full KV pool, if any.
+
+        Only the prefix cache for models with short convolutions supports hybrid SWA memory.
+        """
         if self.loop_cache_policy == "last_exited":
             return "last-exited KV"
         return None
@@ -96,7 +106,7 @@ class EngineConfig:
     def max_seq_len(self) -> int:
         if self.max_seq_len_override is not None:
             return self.max_seq_len_override
-        return self.model_config.rotary_config.max_position
+        return self.model_config.context_len
 
     @property
     def max_forward_len(self) -> int:

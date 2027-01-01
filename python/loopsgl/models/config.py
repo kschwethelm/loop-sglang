@@ -29,10 +29,13 @@ class ModelConfig:
     num_kv_heads: int
     head_dim: int
     hidden_size: int
+    # The number of valid token ids, without the padding rows some checkpoints store.
     vocab_size: int
+    context_len: int
     intermediate_size: int
     rms_norm_eps: float
-    rotary_config: RotaryConfig
+    # None for models without rotary position embedding.
+    rotary_config: RotaryConfig | None
     hidden_act: str
     tie_word_embeddings: bool
     num_experts: int
@@ -44,6 +47,8 @@ class ModelConfig:
     # The number of preceding tokens a windowed layer attends to, and -1 without a window.
     # Follows SGLang's attention-layer attribute, which is the HF window size minus one.
     sliding_window_size: int = -1
+    # Whether short convolutions keep a state per request, besides the KV cache.
+    has_sconv_state: bool = False
     loop_params: LoopParams = LoopParams(loop_steps=1)
     hf_config: PretrainedConfig | None = None
 
@@ -57,6 +62,11 @@ class ModelConfig:
         return self.loop_steps if steps is None else steps
 
     @property
+    def has_relative_attention(self) -> bool:
+        """Whether a learned relative position bias replaces RoPE."""
+        return self.rotary_config is None
+
+    @property
     def is_moe(self) -> bool:
         return "moe" in self.model_type
 
@@ -64,59 +74,82 @@ class ModelConfig:
     def from_hf(
         cls, config: PretrainedConfig, *, loop_params: LoopParams | None = None
     ) -> ModelConfig:
-        num_kv_heads = getattr(config, "num_key_value_heads", config.num_attention_heads)
+        # Multimodal checkpoints nest the language model's fields in text_config.
+        text_config = config.get_text_config()
+        num_kv_heads = getattr(text_config, "num_key_value_heads", text_config.num_attention_heads)
         head_dim = (
-            getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+            getattr(text_config, "head_dim", None)
+            or text_config.hidden_size // text_config.num_attention_heads
         )
-        tie_word_embeddings = getattr(config, "tie_word_embeddings", False)
+        tie_word_embeddings = getattr(text_config, "tie_word_embeddings", False)
         model_type = getattr(config, "model_type", "")
-        num_experts = getattr(config, "num_local_experts", getattr(config, "num_experts", 0))
-        num_experts_per_tok = getattr(config, "num_experts_per_tok", 0)
-        moe_intermediate_size = getattr(config, "moe_intermediate_size", 0)
-        norm_topk_prob = getattr(config, "norm_topk_prob", False)
+        num_experts = getattr(
+            text_config, "num_local_experts", getattr(text_config, "num_experts", 0)
+        )
+        num_experts_per_tok = getattr(text_config, "num_experts_per_tok", 0)
+        moe_intermediate_size = getattr(text_config, "moe_intermediate_size", 0)
+        norm_topk_prob = getattr(text_config, "norm_topk_prob", False)
         architectures = getattr(config, "architectures", None) or []
+        vocab_size = getattr(text_config, "unpadded_vocab_size", None) or text_config.vocab_size
+        context_len = text_config.max_position_embeddings
+
+        sliding_window_size = getattr(text_config, "sliding_window_size", -1)
+        loop_steps = getattr(text_config, "loop_steps", 1)
+        has_sconv_state = text_config.model_type == "inkling2_loop_text"
+        if text_config.model_type == "inkling2_loop_text":
+            # Inkling's window counts the current token.
+            sliding_window_size -= 1
+            loop_steps = text_config.loop_num_passes
+            # The page table holds the whole context of every request slot, so the full 1M tokens
+            # are opt-in through --max-seq-len-override.
+            context_len = min(context_len, 131072)
 
         # Transformers 5 moves rope_theta into rope_parameters, as read in SGLang's qwen3.py.
-        rope_parameters = getattr(config, "rope_parameters", None)
+        rope_parameters = getattr(text_config, "rope_parameters", None)
         if rope_parameters and "rope_theta" in rope_parameters:
             rope_theta = rope_parameters["rope_theta"]
             rope_scaling = rope_parameters
         else:
-            rope_theta = getattr(config, "rope_theta", None)
-            rope_scaling = getattr(config, "rope_scaling", None)
-        if rope_theta is None:
-            raise ValueError("The model config must define rope_theta")
-        params = loop_params or LoopParams()
-        decode_steps = (
-            params.loop_steps if params.loop_steps is not None else getattr(config, "loop_steps", 1)
-        )
-
-        return cls(
-            num_layers=config.num_hidden_layers,
-            num_qo_heads=config.num_attention_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-            hidden_size=config.hidden_size,
-            vocab_size=config.vocab_size,
-            intermediate_size=config.intermediate_size,
-            hidden_act=config.hidden_act,
-            rms_norm_eps=config.rms_norm_eps,
-            tie_word_embeddings=tie_word_embeddings,
-            rotary_config=RotaryConfig(
+            rope_theta = getattr(text_config, "rope_theta", None)
+            rope_scaling = getattr(text_config, "rope_scaling", None)
+        if rope_theta is not None:
+            rotary_config = RotaryConfig(
                 head_dim=head_dim,
                 rotary_dim=head_dim,
-                max_position=config.max_position_embeddings,
+                max_position=context_len,
                 base=rope_theta,
                 scaling=rope_scaling,
                 is_neox_style=getattr(
-                    config, "rope_is_neox_style", getattr(config, "rope_is_neox", True)
+                    text_config, "rope_is_neox_style", getattr(text_config, "rope_is_neox", True)
                 ),
-            ),
+            )
+        elif getattr(text_config, "d_rel", None) is not None:
+            # A learned relative position bias replaces RoPE.
+            rotary_config = None
+        else:
+            raise ValueError("The model config must define rope_theta")
+        params = loop_params or LoopParams()
+        decode_steps = params.loop_steps if params.loop_steps is not None else loop_steps
+
+        return cls(
+            num_layers=text_config.num_hidden_layers,
+            num_qo_heads=text_config.num_attention_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            hidden_size=text_config.hidden_size,
+            vocab_size=vocab_size,
+            context_len=context_len,
+            intermediate_size=text_config.intermediate_size,
+            hidden_act=text_config.hidden_act,
+            rms_norm_eps=text_config.rms_norm_eps,
+            tie_word_embeddings=tie_word_embeddings,
+            rotary_config=rotary_config,
             num_experts=num_experts,
             num_experts_per_tok=num_experts_per_tok,
             moe_intermediate_size=moe_intermediate_size,
             norm_topk_prob=norm_topk_prob,
-            sliding_window_size=getattr(config, "sliding_window_size", -1),
+            sliding_window_size=sliding_window_size,
+            has_sconv_state=has_sconv_state,
             model_type=model_type,
             architectures=architectures,
             loop_params=LoopParams(

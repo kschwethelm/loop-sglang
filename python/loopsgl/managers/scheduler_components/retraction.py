@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING, List
 
 from loopsgl.kvcache.base import RetractionBackup
 from loopsgl.managers.scheduler_components.prefill import PrefillAdder
+from loopsgl.utils import align_down
 
 if TYPE_CHECKING:
     from loopsgl.core import Req
     from loopsgl.kvcache import BaseKVCachePool
+    from loopsgl.kvcache.sconv_pool import SconvStatePool
     from loopsgl.managers.scheduler_components.cache import CacheManager
     from loopsgl.managers.scheduler_components.decode import DecodeManager
     from loopsgl.managers.scheduler_components.table import TableManager
@@ -27,6 +29,7 @@ class RetractionManager:
     table_manager: TableManager
     decode_manager: DecodeManager
     max_cpu_bytes: int
+    sconv_state_pool: SconvStatePool | None = None
     watermark: float = 0.0
     min_free_slots_delay: int | None = None
     retracted_queue: List[Req] = field(default_factory=list)
@@ -41,10 +44,15 @@ class RetractionManager:
         assert req.kv.retraction_backup is None
         assert req.kv.kv_committed_len == req.device_len - 1
         assert req.device_len == req.total_len, "Drain outstanding results before offloading."
+        copy_kwargs = {}
         if self.cache_manager.supports_swa():
             # No forward runs, so the copy keeps only the window rows the next decode reads.
             self.cache_manager.retire_window(req, req.kv.kv_committed_len)
+            swa_start = max(0, req.kv.kv_committed_len - self.cache_manager.sliding_window_size)
+            copy_kwargs = {"swa_start": align_down(swa_start, self.cache_manager.page_size)}
         needed_bytes = self.kv_cache.cpu_copy_size(req.kv.kv_committed_len)
+        if self.sconv_state_pool is not None:
+            needed_bytes += self.sconv_state_pool.cpu_copy_size
         if needed_bytes > self.max_cpu_bytes - self.cpu_bytes:
             raise RuntimeError(
                 f"CPU KV backup budget exhausted for request {req.uid}: "
@@ -52,7 +60,15 @@ class RetractionManager:
                 f"{self.max_cpu_bytes} limit. Increase --retraction-cpu-memory-gb."
             )
         indices = self.cache_manager.page_table[req.kv.req_pool_idx, : req.kv.kv_committed_len]
-        backup = RetractionBackup(self.kv_cache.get_cpu_copy(indices), req.kv.kv_committed_len)
+        backup = RetractionBackup(
+            self.kv_cache.get_cpu_copy(indices, **copy_kwargs),
+            req.kv.kv_committed_len,
+            sconv_state=(
+                self.sconv_state_pool.get_cpu_copy(req.kv.req_pool_idx)
+                if self.sconv_state_pool is not None
+                else None
+            ),
+        )
         # Hybrid SWA copies keep SWA rows only inside the window, below the bound.
         assert backup.nbytes <= needed_bytes
         req.kv.retraction_backup = backup
@@ -79,6 +95,8 @@ class RetractionManager:
             )
             indices = self.cache_manager.page_table[req.kv.req_pool_idx, : req.kv.kv_committed_len]
             self.kv_cache.load_cpu_copy(backup.cpu_tensors, indices)
+            if self.sconv_state_pool is not None:
+                self.sconv_state_pool.load_cpu_copy(backup.sconv_state, req.kv.req_pool_idx)
         except Exception:
             self.cache_manager.release_req(req)
             self.table_manager.free(req.kv.req_pool_idx)

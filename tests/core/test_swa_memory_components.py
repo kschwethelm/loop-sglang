@@ -14,7 +14,9 @@ from loopsgl.env import ENV
 from loopsgl.kvcache.advance import retire_window_rows
 from loopsgl.kvcache.allocator.swa import SWATokenToKVPoolAllocator
 from loopsgl.kvcache.base import RetractionBackup
+from loopsgl.kvcache.hybrid_radix_cache import HybridRadixCacheHandle
 from loopsgl.kvcache.prefill_budget import estimate_swa_kv_tokens
+from loopsgl.kvcache.sconv_pool import SconvStatePool, SconvType
 from loopsgl.kvcache.swa_memory_pool import SWAKVPool
 from loopsgl.managers.schedule_batch import ScheduleBatch
 from loopsgl.managers.scheduler_components.cache import CacheManager
@@ -503,3 +505,67 @@ def test_evict_parked_prefill_swa_reclaims_idle_chunks_only() -> None:
     assert allocator.swa_available_size() > before
     cm.release_req(req)
     cm.check_integrity()
+
+
+def test_hybrid_radix_decode_releases_expired_prefix_window_locks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decode window eviction unlocks expired HybridRadixCache prefix pages."""
+    monkeypatch.setattr(ENV.SWA_EVICTION_INTERVAL, "value", 4)
+    page_size, window = 4, 8
+    pool, allocator = _make_allocator(page_size, size=64, size_swa=32)
+    core.set_global_ctx(core.Context(page_size=page_size))
+    page_table = torch.zeros((2, 48), dtype=torch.int32)
+    sconv_pool = SconvStatePool(
+        num_layers=1,
+        max_running_req=2,
+        kernel_size=2,
+        dims={SconvType.K: 2},
+        dtype=torch.float32,
+        device=CPU,
+        num_checkpoints=4,
+    )
+    cm = CacheManager(
+        64 // page_size,
+        page_size,
+        page_table,
+        disable_radix_cache=False,
+        kv_cache=pool,
+        token_to_kv_pool_allocator=allocator,
+        sliding_window_size=window,
+        sconv_state_pool=sconv_pool,
+    )
+    # Seed a 16-token cached prefix with a state checkpoint at 16.
+    seed = _admit(cm, 16, row=0, uid=0)
+    seed.kv.kv_committed_len = 16
+    assert cm.track_state(seed, 16) is not None
+    cm.cache_req(seed, finished=True)
+
+    # Match the 16-token prefix (lock_start = 8, cached_len = 16) and decode to seqlen = 21.
+    req = Req(1, torch.arange(1, 18, dtype=torch.int32), SamplingParams(max_new_tokens=16))
+    handle = cm.match_req(req).cuda_handle
+    assert isinstance(handle, HybridRadixCacheHandle)
+    assert handle.cached_len == 16 and handle.swa_lock_start == 8
+    cm.lock(handle)
+    req.kv.cache_handle = handle
+    req.kv.req_pool_idx = 0
+    req.kv.kv_committed_len = 16
+    req.kv.kv_allocated_len = 16
+    req.kv.swa_evicted_seqlen = 16
+    page_table[0, :16].copy_(handle.get_matched_indices())
+    page_table[0, 16:24] = cm._allocate(2)
+    req.kv.kv_allocated_len = 24
+    req.device_len = 21
+    for tok in range(4):
+        req.append_host(100 + tok)
+    req.decode_batch_idx = 1
+
+    # At seqlen=21, window=8: floor is 21 - 1 - 8 = 12, which is >= lock_start (8) + interval (4).
+    batch = ScheduleBatch(reqs=[req], phase="decode")
+    batch.maybe_evict_swa(cm, launches_before_result=False, chunked_prefill_size=0)
+    assert isinstance(req.kv.cache_handle, HybridRadixCacheHandle)
+    assert req.kv.cache_handle.swa_lock_start == 12
+    assert cm.hybrid_cache is not None
+    assert cm.hybrid_cache.swa_size_info.protected_size == 4
+    cm.release_req(req)
+    cm.clear()

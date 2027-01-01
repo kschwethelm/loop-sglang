@@ -66,10 +66,11 @@ class SchedulerMetricsReporter:
 
     def _swa_token_usage(self) -> tuple[int, float] | None:
         """Report the sliding-window pool separately, as SGLang's PoolStats does."""
-        swa = self.scheduler.cache_manager.swa_allocator
+        cache = self.scheduler.cache_manager
+        swa = cache.swa_allocator
         if swa is None:
             return None
-        num_used = swa.size_swa - swa.swa_available_size()
+        num_used = swa.size_swa - cache.swa_available_size
         return num_used, num_used / swa.size_swa
 
     def _prefill_usage_msg(self) -> str:

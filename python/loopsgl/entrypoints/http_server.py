@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict
 from http import HTTPStatus
@@ -11,7 +12,7 @@ from typing import Any, AsyncIterator, List, Literal, NamedTuple
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prompt_toolkit import PromptSession, print_formatted_text
 from prompt_toolkit.completion import WordCompleter
 from pydantic import (
@@ -120,13 +121,54 @@ async def stream_with_cancellation(
         raise
 
 
+# Adapted from SGLang v1.0.1: python/sglang/srt/entrypoints/http_server.py.
+# Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
+# Global context: the request goes straight to the tokenizer manager before the server listens,
+# where SGLang posts it from a thread and reports an unhealthy server until it returns.
+# The prompt is long, since models without prefill graphs compile their kernels for large batches
+# on the first long prefill.
+async def _execute_server_warmup(state: TokenizerManager) -> None:
+    """Generate a few tokens, so kernels that compile on first use are built before serving.
+
+    Added to SGLang's single request: a short sampled one, since FlashInfer compiles its sampling
+    kernels.
+    """
+    tic = time.perf_counter()
+    longest = min(1024, state.max_req_len // 2)
+    requests: list[tuple[int, dict[str, Any]]] = [
+        (longest, {"max_new_tokens": min(8, state.max_req_len - longest)}),
+        (min(8, longest), {"temperature": 1.0, "top_p": 0.9}),
+    ]
+    for i, (prompt_len, overrides) in enumerate(requests):
+        params = {"temperature": 0.0, "max_new_tokens": 1, "ignore_eos": True, **overrides}
+        uid = state.new_request()
+        # Different tokens, so that no prompt reuses the prefix of another one.
+        input_ids = [10 + i] * prompt_len
+        await state.send_request(
+            GenerateReqInput(uid=uid, input_ids=input_ids, sampling_params=SamplingParams(**params))
+        )
+        async with aclosing(state._wait_one_response(uid)) as responses:
+            async for _ in responses:
+                pass
+    logger.info("Server warmup took %.1f s", time.perf_counter() - tic)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    yield
-    # shutdown code here
-    global _GLOBAL_STATE
-    if _GLOBAL_STATE is not None:
-        await _GLOBAL_STATE.close()
+    try:
+        state = get_global_state()
+        if not state.server_args.skip_server_warmup:
+            # An error here stops uvicorn's startup, and with it the server.
+            await _execute_server_warmup(state)
+            # Freeze GC after server warmup so static objects skip future GC gen2 collection.
+            await state.freeze_gc()
+        logger.info("The server is fired up and ready to roll!")
+        yield
+    finally:
+        # shutdown code here
+        global _GLOBAL_STATE
+        if _GLOBAL_STATE is not None:
+            await _GLOBAL_STATE.close()
 
 
 app = FastAPI(title="LoopSGL API Server", version="0.0.1", lifespan=lifespan)
@@ -263,6 +305,15 @@ async def server_info() -> JSONResponse:
 async def flush_cache() -> JSONResponse:
     info = await get_global_state().scheduler_request(FlushCacheReqInput)
     return JSONResponse(info)
+
+
+@app.api_route("/freeze_gc", methods=["GET", "POST"])
+async def freeze_gc_async() -> Response:
+    """
+    See engine.freeze_gc for more details.
+    """
+    await get_global_state().freeze_gc()
+    return Response(content="Garbage collection frozen.\n", status_code=200)
 
 
 @app.api_route("/v1", methods=["GET", "POST", "HEAD", "OPTIONS"])
@@ -510,7 +561,6 @@ def _setup_and_run_http_server(
     app.state.openai_serving_completion = OpenAIServingCompletion(tokenizer_manager)
     app.state.openai_serving_chat = OpenAIServingChat(tokenizer_manager)
 
-    logger.info(f"API server is ready to serve on {host}:{port}")
     if not run_shell:
         uvicorn.run(app, host=host, port=port)
     else:

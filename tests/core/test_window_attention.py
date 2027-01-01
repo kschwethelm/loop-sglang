@@ -201,7 +201,9 @@ def test_sliding_window_attention(
     backend: str, window: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Windowed and full layers match a band-masked reference in prefill, decode, and replay."""
-    model_config = SimpleNamespace(head_dim=DIM, sliding_window_size=window)
+    model_config = SimpleNamespace(
+        head_dim=DIM, sliding_window_size=window, has_relative_attention=False
+    )
     reason = selector._unsupported_reason(
         backend,
         SimpleNamespace(model_config=model_config),

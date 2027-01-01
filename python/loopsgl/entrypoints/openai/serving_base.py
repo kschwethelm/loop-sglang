@@ -2,8 +2,9 @@
 # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
 # Global context: generation outputs are StrOutput replies, which _generate_request sends and
 # adapts to the output dicts of SGLang's TokenizerManager.generate_request, with the
-# incremental text of SGLang's incremental streaming output. Replies carry the loop steps of
-# their text when the request asks for them. Responses are FastAPI JSONResponse objects.
+# incremental text and token ids of SGLang's incremental streaming output. Replies carry the
+# loop steps of their text when the request asks for them. Responses are FastAPI JSONResponse
+# objects.
 # Removed features: LoRA adapters named in the model parameter, custom metric labels, routing
 # keys and data-parallel rank headers, request logging, request timing, DeepSeek-V3.2 encoding
 # errors and the conversion off the event loop.
@@ -187,8 +188,9 @@ class OpenAIServingBase(ABC):
         """Submit the request and yield its replies as SGLang output dicts.
 
         Global context: this stands in for SGLang's TokenizerManager.generate_request. Each
-        dict holds the text generated since the previous one, as with SGLang's incremental
-        streaming output. A generator closed before the last reply aborts the request.
+        dict holds the text and token ids generated since the previous one, as with SGLang's
+        incremental streaming output. A generator closed before the last reply aborts the
+        request.
         """
         uid = adapted_request.uid
         await self.tokenizer_manager.send_request(adapted_request)
@@ -200,7 +202,12 @@ class OpenAIServingBase(ABC):
                 # Loops: one loop-step count per character of the text, when requested.
                 if reply.incremental_loop_steps is not None:
                     meta_info["loop_steps"] = reply.incremental_loop_steps
-                yield {"index": 0, "text": reply.incremental_output, "meta_info": meta_info}
+                yield {
+                    "index": 0,
+                    "text": reply.incremental_output,
+                    "output_ids": reply.output_ids,
+                    "meta_info": meta_info,
+                }
         finally:
             # Closing the waiter aborts the request if it has not finished.
             await responses.aclose()

@@ -39,6 +39,7 @@ class StopChecker:
         )
         self.output_ids: List[int] = []
         self.matched_stop: str | None = None
+        self.tail_str = ""
         self.buffer_length = max((len(stop) - 1 for stop in self.stop_strs), default=0)
         # A Unicode character can span four byte tokens, and generation may tokenize a
         # stop differently from encode(stop).
@@ -63,6 +64,7 @@ class StopChecker:
         tail = self.tokenizer.decode(
             self.output_ids[-self.tail_tokens :], skip_special_tokens=self.skip_special_tokens
         )
+        self.tail_str = tail
         if not any(stop in tail for stop in self.stop_strs):
             return None
 
@@ -74,3 +76,11 @@ class StopChecker:
                 self.matched_stop = stop
                 return text[: start + len(stop) if self.no_stop_trim else start]
         return None
+
+    def check_match_stop_str_prefix(self) -> bool:
+        """Whether the text so far ends in the start of a stop string or inside a character."""
+        if self.tail_str.endswith("\ufffd"):
+            return True
+        return any(
+            self.tail_str.endswith(stop[:i]) for stop in self.stop_strs for i in range(1, len(stop))
+        )

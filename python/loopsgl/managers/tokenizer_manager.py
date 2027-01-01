@@ -12,6 +12,7 @@ from loopsgl.managers.io_struct import (
     BaseReq,
     BatchStrOutput,
     BatchTokenizedGenerateReqInput,
+    FreezeGCReq,
     GenerateReqInput,
     LogprobOutput,
     RequestOutputStats,
@@ -28,6 +29,7 @@ from loopsgl.managers.utils import (
     truncate_input_ids,
 )
 from loopsgl.utils import ZmqAsyncPullQueue, ZmqAsyncPushQueue, init_logger
+from loopsgl.utils.gc_utils import freeze_gc
 from loopsgl.utils.hf_transformers import get_tokenizer
 
 if TYPE_CHECKING:
@@ -597,6 +599,11 @@ class TokenizerManager:
             return reply.result
         finally:
             self.control_futures.pop(uid, None)
+
+    async def freeze_gc(self) -> None:
+        """Send a freeze_gc message to the scheduler first, then freeze locally."""
+        await self.send_to_scheduler.put(FreezeGCReq())
+        freeze_gc("Tokenizer Manager")
 
     def shutdown(self) -> None:
         """Stop frontend tasks and close the IPC sockets owned by this manager."""

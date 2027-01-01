@@ -11,7 +11,7 @@ from loopsgl.attention import selector
 def config(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Provide backend capabilities without loading GPU libraries or HF metadata."""
     module = SimpleNamespace(
-        flash_attn_varlen_func_v4=object(),
+        is_flash_attention_v4_available=lambda: True,
         BatchPrefillWithPagedKVCacheWrapper=object(),
         BatchDecodeWithPagedKVCacheWrapper=object(),
         trtllm_batch_decode_with_kv_cache=object(),
@@ -28,7 +28,11 @@ def config(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         dtype=torch.bfloat16,
         tp_info=SimpleNamespace(rank=0, size=1),
         model_config=SimpleNamespace(
-            head_dim=128, num_qo_heads=2, num_kv_heads=2, sliding_window_size=-1
+            head_dim=128,
+            num_qo_heads=2,
+            num_kv_heads=2,
+            sliding_window_size=-1,
+            has_relative_attention=False,
         ),
     )
 
@@ -42,7 +46,7 @@ def config(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ((10, 0), 128, ("trtllm", 64)),
         ((10, 0), 96, ("fa", 128)),
         ((11, 0), 128, ("fa", 128)),
-        ((11, 0), 136, ("fa", 128)),
+        ((11, 0), 96, ("fa", 128)),
     ],
 )
 def test_auto_attention_backend(
@@ -57,21 +61,25 @@ def test_auto_attention_backend(
     assert selector.select_attention_backend(config) == expected
 
 
-@pytest.mark.parametrize(("capability", "supported"), [((8, 0), True), ((8, 9), False)])
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize(
+    ("capability", "supported"), [((8, 0), False), ((8, 9), False), ((9, 0), True)]
+)
 def test_flash_attention_sliding_window_support(
     config: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     capability: tuple[int, int],
     supported: bool,
+    head_dim: int,
 ) -> None:
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     config.attention_backend = "fa"
-    config.model_config.head_dim = 256
+    config.model_config.head_dim = head_dim
     config.model_config.sliding_window_size = 1023
     if supported:
         assert selector.select_attention_backend(config) == ("fa", 1)
     else:
-        with pytest.raises(ValueError, match="sliding windows on SM86/SM89"):
+        with pytest.raises(ValueError, match="sliding windows are incorrect on SM8x"):
             selector.select_attention_backend(config)
         config.attention_backend = "auto"
         config.loop_cache_policy = "last_exited"
@@ -85,7 +93,7 @@ def test_missing_attention_backend_falls_back(
     import_module = selector.importlib.import_module
 
     def unavailable_flash_attention(name: str) -> SimpleNamespace:
-        if name == "sgl_kernel.flash_attn":
+        if name == "sgl_fa3":
             raise ImportError("FlashAttention is unavailable")
         return import_module(name)
 
@@ -99,8 +107,8 @@ def test_missing_attention_backend_falls_back(
         ("fa,fi", (9, 0), 96, 1, "FlashInfer FA2 requires head dimensions"),
         ("trtllm", (10, 0), 128, 1, "TRTLLM requires a page size"),
         ("fa", (10, 0), 136, 1, "FA4 paged attention requires a page size"),
-        ("fa", (10, 0), 136, 128, "FA4 SM10x prefill requires head dimensions"),
-        ("fa", (11, 0), 192, 128, "FA4 split KV requires head dimensions"),
+        ("fa", (10, 0), 136, 128, "FA4 requires head dimensions"),
+        ("fa", (11, 0), 136, 128, "FA4 requires head dimensions"),
         ("trtllm", (11, 0), 128, 64, "TRTLLM auto decode requires an SM10x GPU"),
     ],
 )
