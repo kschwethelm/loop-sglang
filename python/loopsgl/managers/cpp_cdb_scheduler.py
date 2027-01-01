@@ -39,6 +39,8 @@ class CppCDBScheduler(CDBScheduler):
             or not isinstance(runner.attn_backend, FlashAttentionBackend)
             or runner.graph_runner.max_graph_bs < config.max_running_req
             or runner.model.model.loop_params.exit_threshold is None
+            or config.model_config.supports_request_loops
+            or config.enable_hierarchical_cache
             or config.enable_cuda_event_timing
             or runner.page_table.shape[1] % config.page_size
             or self.cache_manager.swa_allocator is not None
@@ -46,9 +48,9 @@ class CppCDBScheduler(CDBScheduler):
         ):
             raise ValueError(
                 "The C++ scheduler requires refill, one GPU, the fa attention backend, CUDA graphs "
-                "up to the maximum number of running requests, an exit threshold, no CUDA event "
-                "timing, a page size that divides the length of the page table, no hybrid SWA "
-                "memory, and overlap scheduling."
+                "up to the maximum number of running requests, an exit threshold, no per-request "
+                "loop counts, no hierarchical host cache, no CUDA event timing, a page size that "
+                "divides the length of the page table, no hybrid SWA memory, and overlap scheduling."
             )
         self.loop = LoopScheduler(
             runner,

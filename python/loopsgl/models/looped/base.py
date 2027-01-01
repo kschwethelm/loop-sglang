@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Iterable, Literal, Set, Tuple
 
 from loopsgl.core import LoopParams, get_global_ctx
 from loopsgl.distributed import try_get_tp_info
+from loopsgl.layers.logits_processor import LogitsProcessorOutput
 from loopsgl.model_loader.weight_utils import default_weight_loader
 from loopsgl.utils import init_logger
 from torch import nn
@@ -219,13 +220,19 @@ class BaseLoopedModel(ABC, nn.Module):
 class BaseLoopedForCausalLM(BaseLLMModel):
     model: BaseLoopedModel
 
-    def forward(self) -> torch.Tensor:
-        hidden_states = self.model.forward(get_global_ctx().batch.input_ids)
-        return self.lm_head.forward(hidden_states)
+    def forward(self) -> LogitsProcessorOutput:
+        batch = get_global_ctx().batch
+        hidden_states = self.model.forward(batch.input_ids)
+        return self.logits_processor(batch.input_ids, hidden_states, self.lm_head, batch)
 
-    def forward_coda(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Run the transformer coda and return vocabulary logits."""
-        return self.lm_head.forward(self.model.forward_coda(hidden_states))
+    def forward_coda(self, hidden_states: torch.Tensor) -> LogitsProcessorOutput:
+        """Run the transformer coda and compute the logits.
+
+        Loops: the input IDs belong to the prelude and are not set in this phase.
+        """
+        batch = get_global_ctx().batch
+        hidden_states = self.model.forward_coda(hidden_states)
+        return self.logits_processor(None, hidden_states, self.lm_head, batch)
 
     def map_weight_name(self, name: str) -> str | None:
         """Return the runtime name for a checkpoint tensor, or None to skip it."""

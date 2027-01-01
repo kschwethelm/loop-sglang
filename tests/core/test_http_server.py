@@ -21,6 +21,7 @@ from loopsgl.entrypoints import http_server
 from loopsgl.entrypoints.openai.protocol import ChatCompletionRequest
 from loopsgl.entrypoints.openai.serving_chat import OpenAIServingChat
 from loopsgl.entrypoints.openai.serving_completions import OpenAIServingCompletion
+from loopsgl.layers.logits_processor import LogitsProcessorOutput
 from loopsgl.managers.base_scheduler import BaseScheduler
 from loopsgl.managers.detokenizer_manager import DetokenizerManager
 from loopsgl.managers.io_struct import (
@@ -34,6 +35,7 @@ from loopsgl.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
 from loopsgl.managers.tokenizer_manager import TokenizerManager
+from loopsgl.parser.code_completion_parser import generate_completion_prompt
 from loopsgl.server_args import ServerArgs
 
 # The usage details of a request without reasoning, from a server without --enable-cache-report.
@@ -79,7 +81,14 @@ class NativeTestManager(TokenizerManager):
         self._raise_if_unavailable()
 
     async def _send_one_request(self, obj: TokenizedGenerateReqInput) -> None:
-        req = Req(obj.uid, obj.input_ids, obj.sampling_params)
+        req = Req(
+            obj.uid,
+            obj.input_ids,
+            obj.sampling_params,
+            return_logprob=obj.return_logprob,
+            top_logprobs_num=obj.top_logprobs_num,
+        )
+        prompt_len = len(obj.input_ids)
         cache = Mock()
         cache.lazy_free_region = nullcontext
         processor = SchedulerBatchResultProcessor(
@@ -101,9 +110,22 @@ class NativeTestManager(TokenizerManager):
             token = self.final_token if index == steps - 1 else 8
             outputs = processor.process_batch_result(
                 SimpleNamespace(
-                    batch=SimpleNamespace(is_prefill=False), reqs=[req], is_middle_chunks=[False]
+                    batch=SimpleNamespace(is_prefill=False),
+                    reqs=[req],
+                    is_middle_chunks=[False],
+                    logits_metadata=SimpleNamespace(
+                        output_positions_cpu=[prompt_len + index], prompt_lens_cpu=[prompt_len]
+                    ),
                 ),
-                SimpleNamespace(next_tokens_cpu=torch.tensor([token])),
+                SimpleNamespace(
+                    next_tokens_cpu=torch.tensor([token]),
+                    # Token i scores -(i + 1); token 9 is the runner-up, 0.5 lower.
+                    logits_output=LogitsProcessorOutput(
+                        next_token_logprobs=torch.tensor([-1.0 - index]),
+                        next_token_top_logprobs_val=torch.tensor([[-1.0 - index, -1.5 - index]]),
+                        next_token_top_logprobs_idx=torch.tensor([[token, 9]]),
+                    ),
+                ),
             )
             self.rid_to_state[obj.uid].out_list.extend(detokenizer.detokenize(outputs))
         self.rid_to_state[obj.uid].event.set()
@@ -528,6 +550,103 @@ def test_completion_prompt_keeps_sglang_default_limit(chat_server: ChatTestManag
     assert not chat_server.rid_to_state
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_logprobs(chat_server: ChatTestManager, stream: bool) -> None:
+    """Every endpoint returns the score of each token once, also of tokens without text."""
+    options = {"model": "m", "max_tokens": 3, "stream": stream}
+    messages = [{"role": "user", "content": "t8"}]
+    params = {"max_new_tokens": 3}
+    native = {"input_ids": [8, 9], "sampling_params": params, "stream": stream}
+    requests = [
+        ("/v1/completions", {**options, "prompt": "t8", "logprobs": 2}),
+        ("/v1/completions", {**options, "prompt": "t8", "logprobs": 0, "echo": True}),
+        (
+            "/v1/chat/completions",
+            {**options, "messages": messages, "logprobs": True, "top_logprobs": 2},
+        ),
+        ("/v1/chat/completions", {**options, "messages": messages, "logprobs": True}),
+        ("/generate", {**native, "return_logprob": True, "top_logprobs_num": 2}),
+        ("/generate", {**native, "return_logprob": True, "return_text_in_logprobs": True}),
+    ]
+
+    async def run() -> list[list[dict]]:
+        results = []
+        try:
+            async with serve_app(http_server.app) as url, aiohttp.ClientSession() as session:
+                for path, payload in requests:
+                    async with session.post(url + path, json=payload) as response:
+                        body = await response.text()
+                        assert response.status == 200, body
+                        results.append(_stream_chunks(body) if stream else [json.loads(body)])
+        finally:
+            await chat_server.close()
+        return results
+
+    *openai, native_top, native_text = asyncio.run(run())
+    token_text = {token: chat_server.tokenizer.decode([token]) for token in (2, 8, 9)}
+    tokens, scores = [8, 8, 2], [-1.0, -2.0, -3.0]
+    texts = [token_text[token] for token in tokens]
+    completion_top, completion_zero, chat_top, chat = (
+        [
+            choice["logprobs"]
+            for reply in replies
+            for choice in reply["choices"]
+            if choice["logprobs"] is not None
+        ]
+        for replies in openai
+    )
+    for replies in (completion_top, completion_zero):
+        assert [text for reply in replies for text in reply["tokens"]] == texts
+        assert [score for reply in replies for score in reply["token_logprobs"]] == scores
+    assert [row for reply in completion_top for row in reply["top_logprobs"]] == [
+        {text: score, token_text[9]: score - 0.5} for text, score in zip(texts, scores)
+    ]
+    assert not any(reply["top_logprobs"] for reply in completion_zero)
+    for replies, has_top in ((chat_top, True), (chat, False)):
+        content = [entry for reply in replies for entry in reply["content"]]
+        assert [(entry["token"], entry["logprob"]) for entry in content] == list(zip(texts, scores))
+        assert [bytes(entry["bytes"]).decode() for entry in content] == texts
+        assert [
+            [(top["token"], top["logprob"]) for top in entry["top_logprobs"]] for entry in content
+        ] == [
+            [(text, score), (token_text[9], score - 0.5)] if has_top else []
+            for text, score in zip(texts, scores)
+        ]
+    # /generate streams cumulative lists.
+    for index, reply in enumerate(native_top):
+        count = index + 1 if stream else 3
+        meta_info = reply["meta_info"]
+        assert meta_info["input_token_logprobs"] == meta_info["input_top_logprobs"] == []
+        assert meta_info["output_token_logprobs"] == [
+            [score, token, None] for score, token in zip(scores[:count], tokens)
+        ]
+        assert meta_info["output_top_logprobs"] == [
+            [[score, token, None], [score - 0.5, 9, None]]
+            for score, token in zip(scores[:count], tokens)
+        ]
+    assert native_text[-1]["meta_info"]["output_token_logprobs"] == [
+        list(row) for row in zip(scores, tokens, texts)
+    ]
+    assert "output_top_logprobs" not in native_text[-1]["meta_info"]
+    assert not chat_server.rid_to_state
+
+
+def test_input_logprobs_need_a_whole_prefill(chat_server: ChatTestManager) -> None:
+    """The scores of prompt tokens are rejected on a server that caches or splits prompts."""
+    native = {"input_ids": [8, 9], "sampling_params": {"max_new_tokens": 2}}
+    results = _post_all(
+        chat_server,
+        [
+            ("/generate", {**native, "return_logprob": True, "logprob_start_len": 0}),
+            ("/v1/completions", {"model": "m", "prompt": "t8", "echo": True, "logprobs": 1}),
+        ],
+    )
+    for status, body in results:
+        assert status == 400
+        assert "Input logprobs/forced decoding require" in body.get("message", body.get("detail"))
+    assert not chat_server.rid_to_state
+
+
 def test_completion_prompts(chat_server: ChatTestManager) -> None:
     """Text, token-ID and one-element list prompts complete; echo prepends the prompt."""
     vocab_size = chat_server.server_args.model_config.vocab_size
@@ -537,10 +656,10 @@ def test_completion_prompts(chat_server: ChatTestManager) -> None:
         {"prompt": ["t8 t9"], "max_tokens": 2},
         {"prompt": [[8, 9]], "max_tokens": 2},
         {"prompt": ""},
-        {"prompt": ["t8", "t9"]},
+        {"prompt": ["t8", ""]},
         {"prompt": [8, vocab_size]},
         {"prompt": "t8", "n": 2},
-        {"prompt": "t8", "logprobs": 1},
+        {"prompt": "t8", "logprobs": -1},
         {"prompt": "t8", "suffix": "t9", "best_of": 2},
         {"prompt": "t8", "logit_bias": {"8": 1.0}, "min_p": 0.1},
         {"prompt": "t8", "response_format": {"type": "json_object"}},
@@ -555,16 +674,88 @@ def test_completion_prompts(chat_server: ChatTestManager) -> None:
     assert [status for status, _ in results[:4]] == [200] * 4
     assert [(status, body["message"]) for status, body in results[4:12]] == [
         (400, "Prompt cannot be empty"),
-        (400, "Batched prompts are not supported; send one prompt per request."),
+        (400, "Prompt cannot be empty"),
         (400, "input_ids must contain token IDs within the model vocabulary."),
         (400, "n > 1 is not supported."),
-        (400, "logprobs is not supported."),
-        (400, "best_of, suffix are not supported."),
+        (400, f"logprobs must be in [0, {vocab_size}], got -1."),
+        (400, "suffix needs a completion template; set --completion-template."),
         (400, "logit_bias, min_p are not supported."),
         (400, "response_format is not supported."),
     ]
     assert results[12][0] == 400
     assert not chat_server.rid_to_state
+
+
+@pytest.mark.parametrize("prompts", [["t8 t9", "t10", "t11 t8 t9"], [[8, 9], [10], [11, 8, 9]]])
+def test_completion_batch(chat_server: ChatTestManager, prompts: list) -> None:
+    """Every prompt of a batch gets the choice at its index, and usage counts all of them."""
+    payload = {"model": "m", "prompt": prompts, "max_tokens": 2, "echo": True}
+    too_long = "t10 " * 10_000 if isinstance(prompts[0], str) else [10] * 10_000
+    invalid = {**payload, "prompt": [prompts[0], too_long]}
+    (status, body), (invalid_status, _) = _post_all(
+        chat_server, [payload, invalid], path="/v1/completions"
+    )
+    assert status == 200, body
+    decode = chat_server.tokenizer.decode
+    echoes = [p if isinstance(p, str) else decode(p, skip_special_tokens=True) for p in prompts]
+    assert [choice["index"] for choice in body["choices"]] == [0, 1, 2]
+    assert [choice["text"] for choice in body["choices"]] == [echo + "t8" for echo in echoes]
+    assert body["usage"]["prompt_tokens"] == 6
+    assert body["usage"]["completion_tokens"] == 6
+    # One prompt that is too long fails the batch, and leaves no request behind.
+    assert invalid_status == 400
+    assert not chat_server.rid_to_state
+
+
+def test_completion_batch_stream(chat_server: ChatTestManager) -> None:
+    """A streamed batch sends the chunks of all prompts with their index."""
+    payload = {
+        "model": "m",
+        "prompt": ["t8 t9", "t10"],
+        "max_tokens": 3,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    status, events = _stream_events(chat_server, "/v1/completions", payload)
+    assert status == 200, events
+    *chunks, usage_chunk, done = events
+    assert done == "[DONE]"
+    choices = [chunk["choices"][0] for chunk in chunks]
+    for index in range(2):
+        mine = [choice for choice in choices if choice["index"] == index]
+        assert "".join(choice["text"] for choice in mine) == "t8 t8"
+        assert [choice["finish_reason"] for choice in mine] == [None, None, "stop"]
+    assert usage_chunk["usage"]["prompt_tokens"] == 3
+    assert usage_chunk["usage"]["completion_tokens"] == 6
+    assert not chat_server.rid_to_state
+
+
+def test_completion_template(
+    tiny_checkpoint: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A suffix is rendered with the template, from its name or its file."""
+    assert generate_completion_prompt("a", "b", "qwen_coder") == (
+        "<|fim_prefix|>a<|fim_suffix|>b<|fim_middle|>"
+    )
+    template = {
+        "name": "test",
+        "fim_begin_token": "t8 ",
+        "fim_middle_token": " t9 ",
+        "fim_end_token": " t10",
+        "fim_position": "MIDDLE",
+    }
+    path = tmp_path / "template.json"
+    path.write_text(json.dumps(template))
+    manager = _chat_manager(tiny_checkpoint, monkeypatch, completion_template=str(path))
+    payload = {"model": "m", "prompt": "t11", "max_tokens": 2}
+    results = _post_all(
+        manager,
+        [payload, {**payload, "suffix": "t12"}, {**payload, "suffix": "t12", "prompt": [11]}],
+        path="/v1/completions",
+    )
+    assert [status for status, _ in results] == [200, 200, 400]
+    # The prompt becomes "t8 t11 t9 t12 t10".
+    assert [body["usage"]["prompt_tokens"] for _, body in results[:2]] == [1, 5]
 
 
 def _stream_events(
@@ -979,7 +1170,7 @@ def test_chat_rejects_unsupported_options(chat_server: ChatTestManager) -> None:
     image = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
     payloads = [
         {"n": 2},
-        {"logprobs": True},
+        {"logprobs": True, "top_logprobs": 100_000},
         {"presence_penalty": 1.0},
         {"frequency_penalty": 1.0},
         {"messages": [{"role": "user", "content": [image]}]},
@@ -992,7 +1183,7 @@ def test_chat_rejects_unsupported_options(chat_server: ChatTestManager) -> None:
     assert [error_status for error_status, _ in errors] == [400] * 5
     assert [error["message"] for _, error in errors] == [
         "n > 1 is not supported.",
-        "logprobs is not supported.",
+        "top_logprobs must be in [0, 64], got 100000.",
         "presence_penalty is not supported.",
         "frequency_penalty is not supported.",
         "Model only supports text input; received unsupported content type 'image_url'.",

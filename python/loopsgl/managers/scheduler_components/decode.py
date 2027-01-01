@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Iterable, List, Set
+from typing import TYPE_CHECKING, Callable, Iterable, List, Set, Tuple
 
 from loopsgl.core import Req
 from loopsgl.managers.schedule_batch import ScheduleBatch
@@ -31,6 +31,10 @@ class DecodeManager:
         if self.running_batch is not None and req in self.running_batch.reqs:
             # A restore can reuse the same Req with a different pool row before scheduling.
             self._removed_reqs.add(req)
+
+    def sorted_running_reqs(self) -> Tuple[Req, ...]:
+        """The running requests in an order that is equal on all tensor-parallel ranks."""
+        return tuple(sorted(self.running_reqs, key=lambda req: req.uid))
 
     def abort_req(self, uid: int) -> Req | None:
         for req in self.running_reqs:
@@ -68,15 +72,20 @@ class DecodeManager:
         cache_manager: CacheManager,
         table_manager: TableManager,
         *,
+        has_chunked_req: bool = False,
         retraction_backup: Callable[[Req], None] | None = None,
     ) -> List[Req]:
-        """Retract short-output, long-input requests until the next decode fits."""
+        """Retract short-output, long-input requests until the next decode fits.
+
+        With has_chunked_req, a partly prefilled request holds KV that a retraction cannot
+        free. It continues once the last decode request is retracted too.
+        """
         if cache_manager.check_decode_mem(self.running_reqs):
             return []
         reqs = self._get_decode_retraction_order(self.running_reqs)
         retracted: List[Req] = []
         while not cache_manager.check_decode_mem(reqs):
-            if len(reqs) <= 1:
+            if len(reqs) <= 1 and not has_chunked_req:
                 uid = reqs[0].uid if reqs else None
                 swa = ""
                 if (allocator := cache_manager.swa_allocator) is not None:

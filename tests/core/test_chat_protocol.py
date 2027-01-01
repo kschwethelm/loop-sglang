@@ -19,7 +19,7 @@ import json
 import unittest
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import torch
 from loopsgl.entrypoints.openai.protocol import OPENAI_MAX_N, ChatCompletionRequest, StreamOptions
@@ -40,6 +40,7 @@ def _chat(**server_options) -> OpenAIServingChat:
         enable_cache_report=False,
         get_default_sampling_params=dict,
         hf_config=SimpleNamespace(architectures=[]),
+        model_config=SimpleNamespace(vocab_size=32000),
     )
     for name, value in server_options.items():
         setattr(server_args, name, value)
@@ -227,10 +228,12 @@ class TestServingChatValidation(unittest.TestCase):
         chat = _chat()
         for params, message in (
             ({"n": 2}, "n > 1 is not supported."),
-            ({"logprobs": True, "top_logprobs": 2}, "logprobs is not supported."),
             ({"presence_penalty": 0.5}, "presence_penalty is not supported."),
             ({"frequency_penalty": -0.5}, "frequency_penalty is not supported."),
-            ({"n": 2, "logprobs": True}, "n > 1, logprobs are not supported."),
+            (
+                {"n": 2, "presence_penalty": 0.5},
+                "n > 1, presence_penalty are not supported.",
+            ),
             ({"logit_bias": {"5": 1.0}}, "logit_bias is not supported."),
             ({"response_format": {"type": "json_object"}}, "response_format is not supported."),
             ({"min_p": 0.1}, "min_p is not supported."),
@@ -263,6 +266,7 @@ class TestServingChatValidation(unittest.TestCase):
         for params in (
             {},
             {"n": 1, "logprobs": False, "top_logprobs": 3, "seed": 5},
+            {"logprobs": True, "top_logprobs": 2},
             {"presence_penalty": 0.0, "frequency_penalty": 0.0},
             {"parallel_tool_calls": False},
             {"logit_bias": {}, "response_format": {"type": "text"}},
@@ -271,6 +275,20 @@ class TestServingChatValidation(unittest.TestCase):
         ):
             with self.subTest(params=params):
                 self.assertIsNone(chat._validate_request(self._request(**params)))
+
+    def test_validate_request_bounds_top_logprobs_to_vocab(self):
+        """top_logprobs outside [0, vocab_size] must be a 400, not a topk that
+        kills the scheduler."""
+        chat = _chat()
+        for top_logprobs, ok in ((32001, False), (0, True), (32000, True)):
+            with self.subTest(top_logprobs=top_logprobs):
+                error = chat._validate_request(
+                    self._request(logprobs=True, top_logprobs=top_logprobs)
+                )
+                self.assertEqual(
+                    error,
+                    None if ok else f"top_logprobs must be in [0, 32000], got {top_logprobs}.",
+                )
 
     def test_output_limit_precedence_preserves_zero_during_validation(self):
         """A zero completion limit must not fall back during context validation."""
@@ -621,6 +639,92 @@ class TestUsageReasoningTokens(unittest.TestCase):
         self.assertEqual(no_reasoning.completion_tokens_details.reasoning_tokens, 0)
 
 
+class TestStreamingLogprobs(unittest.TestCase):
+    """Adapted from SGLang v1.0.1: test/registered/unit/entrypoints/openai/test_serving_chat.py."""
+
+    def _collect(self, chat, text, score, request, patched, replacement):
+        content = {
+            "text": text,
+            "meta_info": {
+                "id": "chatcmpl-logprobs",
+                "output_token_logprobs": [score],
+                "output_top_logprobs": [],
+            },
+        }
+        choice_logprobs = chat._process_response_logprobs(content).model_dump()
+
+        async def _run():
+            return [
+                json.loads(chunk.removeprefix("data: "))["choices"][0]
+                async for chunk in chat._generate_stream_content(
+                    content=content,
+                    index=0,
+                    request=request,
+                    created=123,
+                    stream_offsets={},
+                    reasoning_parser_dict={},
+                    parser_dict={},
+                    has_tool_calls={},
+                    finish_reason_type="stop",
+                    choice_logprobs=choice_logprobs,
+                    continuous_usage_stats=False,
+                    prompt_tokens={0: 5},
+                    reasoning_tokens={0: 0},
+                    completion_tokens={0: 1},
+                )
+            ]
+
+        with patch.object(chat, patched, replacement):
+            choices = asyncio.run(_run())
+        return choices, choice_logprobs
+
+    def _request(self, **params):
+        return ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            stream=True,
+            logprobs=True,
+            **params,
+        )
+
+    def test_streaming_logprobs_attached_with_reasoning_parser(self):
+        """Logprobs must ride on the reasoning chunk when a reasoning parser is active."""
+        chat = _chat()
+        chat.reasoning_parser = "qwen3"
+        choices, expected = self._collect(
+            chat,
+            "thinking...",
+            (-0.1, 1, "think"),
+            self._request(separate_reasoning=True),
+            "_process_reasoning_stream",
+            lambda *args: ("Let me think", "answer"),
+        )
+        self.assertEqual(
+            [choice["delta"].get("reasoning_content") for choice in choices],
+            ["Let me think", None],
+        )
+        self.assertEqual([choice["logprobs"] for choice in choices], [expected, None])
+
+    def test_streaming_logprobs_flushed_when_tool_parser_buffers_delta(self):
+        """Logprobs must be flushed on a standalone chunk when the tool parser emits no delta."""
+        chat = _chat()
+        chat.tool_call_parser = "hermes"
+
+        async def _empty_tool_stream(*args, **kwargs):
+            return
+            yield  # make it an async generator
+
+        choices, expected = self._collect(
+            chat,
+            "(<",
+            (-0.3, 9, "(<"),
+            self._request(tools=[{"type": "function", "function": {"name": "get_weather"}}]),
+            "_process_tool_call_stream",
+            _empty_tool_stream,
+        )
+        self.assertEqual([choice["logprobs"] for choice in choices], [expected])
+
+
 class TestContinuousUsage(unittest.TestCase):
     def _collect_continuous_usage(self, cached_tokens, enable_cache_report):
         content = {
@@ -653,6 +757,7 @@ class TestContinuousUsage(unittest.TestCase):
                 parser_dict={},
                 has_tool_calls={},
                 finish_reason_type="stop",
+                choice_logprobs=None,
                 continuous_usage_stats=True,
                 prompt_tokens={0: 10},
                 reasoning_tokens={0: 0},

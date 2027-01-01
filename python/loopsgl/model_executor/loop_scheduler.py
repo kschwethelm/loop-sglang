@@ -14,8 +14,9 @@ from loopsgl.core import ForwardBatch, get_global_ctx
 from loopsgl.kernel.batch import prepare_batch_inputs
 from loopsgl.kernel.utils import load_aot
 from loopsgl.kvcache.last_exited import LastExitedKVCache
+from loopsgl.layers.logits_processor import LogitsProcessorOutput
 
-from .sample import make_device_tensor, sample_with_random
+from .sample import argmax, make_device_tensor, sample_with_random
 
 if TYPE_CHECKING:
     from tvm_ffi import Module
@@ -265,23 +266,25 @@ class LoopScheduler:
         slots, next_tokens = slots.long(), self.outputs[:size]
         model = self.runner.model.model
         batch = self._forward_batch(rows, seq_lens)
+        batch.logits_in_lm_head_dtype = not sample
         if self.version_pool is not None:
             handles = self.page_table[rows.long(), seq_lens.long() - 1]
             self.version_pool.alias_on_device(handles, depths)
         if model.phase_uses_attention("coda"):
             self._prepare_attention(batch)
         with get_global_ctx().forward_batch(batch):
-            logits = self.runner._execute_phase("coda", slots, depths)
-        assert logits is not None
+            output = self.runner._execute_phase("coda", slots, depths)
+        assert isinstance(output, LogitsProcessorOutput)
+        logits = output.next_token_logits
         if sample:
             # FlashInfer requires contiguous parameters.
             temperatures, top_k, top_p = self.filters[:, rows.long()]
             sampled = sample_with_random(logits.float(), temperatures, top_k.int(), top_p, random)
-            next_tokens.copy_(torch.where(random < 0, torch.argmax(logits, dim=-1), sampled))
+            next_tokens.copy_(torch.where(random < 0, argmax(logits), sampled))
         self._assign_pages(rows.long(), seq_lens.long(), pages)
         if model.phase_uses_attention("prelude"):
             if not sample:
-                next_tokens.copy_(torch.argmax(logits, dim=-1))
+                next_tokens.copy_(argmax(logits))
             # The last token of a request has no KV location, so its row uses the dummy request.
             has_successor = has_successor.bool()
             batch = self._forward_batch(

@@ -118,7 +118,11 @@ class SchedulerBatchResultProcessor:
                         stop_text=stop_text,
                         skip_special_tokens=params.skip_special_tokens,
                         loop_steps=(
-                            (loop_steps[i] if loop_steps is not None else default_depth)
+                            (
+                                loop_steps[i]
+                                if loop_steps is not None
+                                else params.num_loops or default_depth
+                            )
                             if params.return_loop_steps
                             else None
                         ),
@@ -163,9 +167,13 @@ class SchedulerBatchResultProcessor:
     def build_request_stats(req: Req) -> RequestOutputStats:
         return RequestOutputStats(
             cached_tokens=req.cached_tokens,
-            # Global context: the prefix cache holds device memory only.
             cached_tokens_details=(
-                {"device": req.cached_tokens, "host": 0} if req.cached_tokens > 0 else None
+                {
+                    "device": req.cached_tokens - req.host_cached_tokens,
+                    "host": req.host_cached_tokens,
+                }
+                if req.cached_tokens > 0
+                else None
             ),
             retraction_count=req.retraction_count,
         )

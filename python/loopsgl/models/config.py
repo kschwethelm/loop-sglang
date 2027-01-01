@@ -49,6 +49,10 @@ class ModelConfig:
     sliding_window_size: int = -1
     # Whether short convolutions keep a state per request, besides the KV cache.
     has_sconv_state: bool = False
+    # Whether gated delta product layers keep a recurrent state per request.
+    has_gdp_state: bool = False
+    # Whether a learned relative position bias replaces RoPE.
+    has_relative_attention: bool = False
     loop_params: LoopParams = LoopParams(loop_steps=1)
     hf_config: PretrainedConfig | None = None
 
@@ -62,9 +66,9 @@ class ModelConfig:
         return self.loop_steps if steps is None else steps
 
     @property
-    def has_relative_attention(self) -> bool:
-        """Whether a learned relative position bias replaces RoPE."""
-        return self.rotary_config is None
+    def supports_request_loops(self) -> bool:
+        """Whether full-depth batching can run each request at its own loop count."""
+        return self.model_type == "dory2"
 
     @property
     def is_moe(self) -> bool:
@@ -96,6 +100,8 @@ class ModelConfig:
         sliding_window_size = getattr(text_config, "sliding_window_size", -1)
         loop_steps = getattr(text_config, "loop_steps", 1)
         has_sconv_state = text_config.model_type == "inkling2_loop_text"
+        has_gdp_state = text_config.model_type == "dory2"
+        has_relative_attention = getattr(text_config, "d_rel", None) is not None
         if text_config.model_type == "inkling2_loop_text":
             # Inkling's window counts the current token.
             sliding_window_size -= 1
@@ -123,8 +129,8 @@ class ModelConfig:
                     text_config, "rope_is_neox_style", getattr(text_config, "rope_is_neox", True)
                 ),
             )
-        elif getattr(text_config, "d_rel", None) is not None:
-            # A learned relative position bias replaces RoPE.
+        elif has_relative_attention or has_gdp_state:
+            # Attention next to gated delta product layers has no position encoding at all.
             rotary_config = None
         else:
             raise ValueError("The model config must define rope_theta")
@@ -150,6 +156,8 @@ class ModelConfig:
             norm_topk_prob=norm_topk_prob,
             sliding_window_size=sliding_window_size,
             has_sconv_state=has_sconv_state,
+            has_gdp_state=has_gdp_state,
+            has_relative_attention=has_relative_attention,
             model_type=model_type,
             architectures=architectures,
             loop_params=LoopParams(

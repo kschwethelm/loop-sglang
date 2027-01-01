@@ -16,7 +16,7 @@ from loopsgl.utils import profile_range
 from .config import EngineConfig
 from .graph import _determine_cuda_graph_bs
 from .model_runner import ForwardOutput, ModelRunner
-from .sample import BatchSamplingArgs
+from .sample import BatchSamplingArgs, argmax
 
 
 def _gather_state(pool: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
@@ -100,12 +100,10 @@ class CDBModelRunner(ModelRunner):
         if batch.is_decode:
             raise ValueError("CDB prefill requires an extend batch")
         with profile_range("cdb.compute.prefill"):
-            if not args.needs_logprobs_or_trace:
-                logits = self._forward_logits(batch)
-                return self.token_readback(self._sample_logits(logits[: batch.size], args, batch))
-            logits, scores = self._forward_with_logprobs(batch, args)
-            tokens = self._sample_with_trace(logits[: batch.size], args, batch)
-            scores = self.sampler.compute_logprobs(logits[: batch.size], tokens, args, scores)
+            if (checkpoints := batch.sconv_checkpoints) is not None:
+                self.sconv_state_pool.copy_slots(checkpoints.restore_src, checkpoints.restore_dst)
+            batch.logits_metadata = args.logits_metadata
+            tokens, scores = self._sample_with_logprobs(self.forward(batch), args, batch)
             return self.token_readback(tokens, scores)
 
     def _write_prelude_state(self, input_ids: torch.Tensor, slots: torch.Tensor) -> None:
@@ -133,13 +131,13 @@ class CDBModelRunner(ModelRunner):
             )
         ):
             return True
-        tokens.copy_(torch.argmax(logits, dim=-1))
+        tokens.copy_(argmax(logits))
         self._write_prelude_state(tokens, slots)
         return False
 
     def _execute_phase(
         self, phase: Literal["prelude", "core", "coda"], slots: torch.Tensor, depths: torch.Tensor
-    ) -> torch.Tensor | None:
+    ) -> torch.Tensor | LogitsProcessorOutput | None:
         assert isinstance(self.model, BaseLoopedForCausalLM)
         model = self.model.model
         if phase == "prelude":
@@ -168,7 +166,7 @@ class CDBModelRunner(ModelRunner):
         batch: ForwardBatch,
         slots: torch.Tensor,
         depths: torch.Tensor | None = None,
-    ) -> torch.Tensor | None:
+    ) -> torch.Tensor | LogitsProcessorOutput | None:
         assert torch.cuda.current_stream() == self.stream
         if not batch.is_decode:
             raise ValueError("CDB phases require decode attention metadata")
@@ -199,23 +197,22 @@ class CDBModelRunner(ModelRunner):
         self, batch: ForwardBatch, slots: torch.Tensor, depths: torch.Tensor
     ) -> torch.Tensor | None:
         gates = self._forward_phase("core", batch, slots, depths)
+        assert not isinstance(gates, LogitsProcessorOutput)
         return None if gates is None else gates[: batch.size]
 
     def forward_coda(
         self, batch: ForwardBatch, slots: torch.Tensor, args: BatchSamplingArgs
     ) -> torch.Tensor:
-        logits = self._forward_phase("coda", batch, slots)
-        assert logits is not None
-        return self._sample_logits(logits[: batch.size], args, batch)
+        output = self._forward_phase("coda", batch, slots)
+        assert isinstance(output, LogitsProcessorOutput)
+        return self._sample_logits(output.next_token_logits[: batch.size], args, batch)
 
     def forward_coda_with_logprobs(
         self, batch: ForwardBatch, slots: torch.Tensor, args: BatchSamplingArgs
     ) -> tuple[torch.Tensor, LogitsProcessorOutput | None]:
-        logits = self._forward_phase("coda", batch, slots)
-        assert logits is not None
-        logits = logits[: batch.size]
-        tokens = self._sample_with_trace(logits, args, batch)
-        return tokens, self.sampler.compute_logprobs(logits, tokens, args)
+        output = self._forward_phase("coda", batch, slots)
+        assert isinstance(output, LogitsProcessorOutput)
+        return self._sample_with_logprobs(output, args, batch)
 
     def supports_fused_boundary(self) -> bool:
         """Require validated TP1 execution and deterministic attention-free boundaries."""

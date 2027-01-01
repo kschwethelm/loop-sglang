@@ -7,6 +7,7 @@ import torch
 
 from loopsgl.core import Req
 from loopsgl.env import ENV
+from loopsgl.kernel.batch import load_token_ids, store_token_ids
 from loopsgl.managers.base_scheduler import BaseScheduler, ForwardInput
 from loopsgl.managers.io_struct import AbortReq, BaseReq, TokenizedGenerateReqInput
 from loopsgl.managers.schedule_batch import ScheduleBatch
@@ -134,7 +135,8 @@ class CDBScheduler(BaseScheduler):
         identities = tuple(token.identity for token in tokens)
         if self._stage_cache is None or self._stage_cache[0] != identities:
             batch = ScheduleBatch([token.req for token in tokens], "decode")
-            data = self._prepare_batch(batch, prepare_sampling=False)
+            # A token's recurrent states are complete only after its coda, which plans checkpoints.
+            data = self._prepare_batch(batch, prepare_sampling=False, prepare_checkpoints=False)
             self._stage_cache = identities, batch, data
         _, batch, data = self._stage_cache
         if prepare_sampling:
@@ -150,6 +152,7 @@ class CDBScheduler(BaseScheduler):
             batch.req_pool_indices,
             batch.seq_lens,
             batch.extend_lens,
+            batch.loop_counts,
             batch.positions,
             batch.out_loc,
             *data.input_tuple,
@@ -195,10 +198,14 @@ class CDBScheduler(BaseScheduler):
                 self.model_runner_stream_ctx,
                 self.cuda_event_timer.measure("prelude"),
             ):
-                data.batch.input_ids = self.token_pool[data.input_tuple]
+                data.batch.input_ids = load_token_ids(self.token_pool, *data.input_tuple)
                 self.model_runner.forward_prelude(data.batch, self._get_state_slots(data))
                 self.metadata_ready = data.batch.metadata_ready
             self._enqueue_new(tokens)
+
+    def _max_depth(self, req: Req) -> int:
+        """The most loops of the request's tokens: its own loop count, or the server's."""
+        return req.sampling_params.num_loops or self.max_depth
 
     def _enqueue_new(self, tokens: list[CDBDecodeToken]) -> None:
         if self.refill or not self.cohort_frozen:
@@ -245,7 +252,7 @@ class CDBScheduler(BaseScheduler):
             if current is None or not current.is_live:
                 continue
             exit_ready = self.disable_lookahead_exit or current.depth > token.depth
-            if current.depth >= self.max_depth or (exit_requested and exit_ready):
+            if current.depth >= self._max_depth(current.req) or (exit_requested and exit_ready):
                 exited.append(current)
         if exited:
             exited_ids = {token.identity for token in exited}
@@ -291,7 +298,7 @@ class CDBScheduler(BaseScheduler):
         # Full depth is a hard cap independent of the asynchronously consumed exit signal.
         remaining: list[CDBDecodeToken] = []
         for token in self.core_ready_tokens:
-            if token.depth >= self.max_depth:
+            if token.depth >= self._max_depth(token.req):
                 self.coda_ready_tokens.append(token)
             else:
                 remaining.append(token)
@@ -311,6 +318,7 @@ class CDBScheduler(BaseScheduler):
                 [token.req for token in tokens], [token.depth for token in tokens]
             )
         data = self._stage_input(tokens, prepare_sampling=True)
+        checkpoints = self._stage_cache[1].prepare_sconv_checkpoints(self.cache_manager)
         if len(tokens) == len(self.coda_ready_tokens):
             self.coda_ready_tokens.clear()
         else:
@@ -338,18 +346,19 @@ class CDBScheduler(BaseScheduler):
                 gpu_tokens = self.model_runner.forward_coda(
                     data.batch, self._get_state_slots(data), data.sample_args
                 )
+            if checkpoints is not None:
+                self.model_runner.sconv_state_pool.copy_slots(
+                    checkpoints.decode_src, checkpoints.decode_dst
+                )
             self.metadata_ready = data.batch.metadata_ready
             for req in data.reqs:
                 req.complete_one(is_middle_chunk=False)
-            self.token_pool[data.write_tuple] = gpu_tokens
+            store_token_ids(self.token_pool, *data.write_tuple, gpu_tokens)
             output = self.model_runner.token_readback(gpu_tokens, scores)
             self._record_row_write()
         self._prelude_successors(data.reqs, precomputed=precomputed)
         self._queue_output(data, output, loop_steps=tuple(token.depth for token in tokens))
-        self.recovery_deferred = False
-        for req in self.deferred_recompute:
-            self.prefill_manager.add_retracted_req(req)
-        self.deferred_recompute.clear()
+        self._end_recovery()
 
     def _run_prefill(self, batch: ScheduleBatch) -> None:
         self._stage_cache = None
@@ -399,16 +408,13 @@ class CDBScheduler(BaseScheduler):
             self.core_ready_tokens or self.coda_ready_tokens or self.next_cohort_tokens
         ):
             # Cancellation can remove the request whose progress deferred victim readmission.
-            self.recovery_deferred = False
-            for req in self.deferred_recompute:
-                self.prefill_manager.add_retracted_req(req)
-            self.deferred_recompute.clear()
+            self._end_recovery()
 
     def _forward_prefill(self, data: ForwardInput) -> ForwardOutput:
         # Shared lifecycle advances only token-producing prefill and coda forwards.
         batch = data.batch
         self._get_state_slots(data)
-        batch.input_ids = self.token_pool[data.input_tuple]
+        batch.input_ids = load_token_ids(self.token_pool, *data.input_tuple)
         with self.cuda_event_timer.measure("prefill"):
             output = self.model_runner.forward_prefill(batch, data.sample_args)
         self.metadata_ready = batch.metadata_ready
@@ -418,10 +424,17 @@ class CDBScheduler(BaseScheduler):
             req.complete_one(is_middle_chunk=middle)
             if not middle:
                 req.is_retracted = False
-        self.token_pool[data.write_tuple] = output.next_tokens_gpu
+        store_token_ids(self.token_pool, *data.write_tuple, output.next_tokens_gpu)
         self._record_row_write()
         self.decode_manager.filter_reqs(data.reqs)
         return output
+
+    def _end_recovery(self) -> None:
+        """Let the victims of the last retraction return."""
+        self.recovery_deferred = False
+        for req in self.deferred_recompute:
+            self.prefill_manager.add_retracted_req(req)
+        self.deferred_recompute.clear()
 
     def _drained_boundary(self) -> bool:
         return not (
@@ -446,6 +459,7 @@ class CDBScheduler(BaseScheduler):
             victims = self.decode_manager.retract_decode(
                 self.cache_manager,
                 self.table_manager,
+                has_chunked_req=self.prefill_manager.has_chunked_req,
                 retraction_backup=(
                     self.retraction_manager.retraction_backup
                     if self.retraction_mode == "offload"
@@ -458,6 +472,9 @@ class CDBScheduler(BaseScheduler):
             self.recovery_deferred = bool(victims)
             if self.retraction_mode == "recompute":
                 self.deferred_recompute.extend(victims)
+        if not self.decode_manager.runnable:
+            # Victims wait for the next token of the remaining requests, but none remain.
+            self._end_recovery()
         self.draining_for_memory = False
         represented = {
             token.req
@@ -478,7 +495,7 @@ class CDBScheduler(BaseScheduler):
         if (
             not self.recovery_deferred
             and self.retraction_manager.runnable
-            and not any(req.kv.holds_kv for req in self.prefill_manager.pending_list)
+            and not self.prefill_manager.has_chunked_req
         ):
             # Restore before fresh admission without draining other requests' token stages.
             self.stream.wait_stream(self.model_runner.stream)

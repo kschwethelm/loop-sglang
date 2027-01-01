@@ -185,7 +185,7 @@ def _check_ouro_loop_cache(policy: LoopCachePolicy, checkpoint: Path) -> None:
             before = [buffer.clone() for buffer in buffers]
             writes.clear()
             with model_runner.ctx.forward_batch(batch):
-                eager = model_runner.model.forward().float()[: batch.size].clone()
+                eager = model_runner.model.forward().next_token_logits.float()[: batch.size].clone()
             assert torch.isfinite(eager).all()
             assert [index for index, _, _ in writes] == expected_indices
             # Shared slots retain the last write; depth-indexed slots retain every step.
@@ -209,7 +209,7 @@ def _check_ouro_loop_cache(policy: LoopCachePolicy, checkpoint: Path) -> None:
                     buffer.copy_(previous)
                 model_runner.attn_backend.prepare_metadata(batch)
                 with model_runner.ctx.forward_batch(batch):
-                    graphed = model_runner.graph_runner.replay(batch).clone()
+                    graphed = model_runner.graph_runner.replay(batch).next_token_logits.clone()
                 torch.testing.assert_close(graphed, eager, rtol=0.02, atol=0.02)
                 assert torch.equal(graphed.argmax(-1), eager.argmax(-1))
                 for buffer, expected in zip(buffers, after):

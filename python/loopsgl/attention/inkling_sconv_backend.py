@@ -2,10 +2,10 @@
 # and ShortConvHybridAttnBackend in
 # python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py.
 # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
-# Global context: the metadata lives on the ForwardBatch, and decode graphs read it from static
-# buffers that prepare_for_replay refills, where SGLang records the refill into the graph. The
-# host locates the inputs of prefix-cache checkpoints. The prefill graph runner owns the static
-# buffers of its graphs, since it captures them before the attention backend exists.
+# Global context: the metadata lives on the ForwardBatch. Decode graphs record its preparation, as
+# in SGLang, and hold it in their own memory. The host locates the inputs of prefix-cache
+# checkpoints. The prefill graph runner owns the static buffers of its graphs, since it captures
+# them before the attention backend exists.
 # Removed features: speculative decoding.
 
 from __future__ import annotations
@@ -140,8 +140,6 @@ class ShortConvHybridAttnBackend(BaseAttnBackend):
     def __init__(self, attn_backend: BaseAttnBackend, state_pool: SconvStatePool) -> None:
         self.attn_backend = attn_backend
         self.state_pool = state_pool
-        self._graph_cache_indices: torch.Tensor | None = None
-        self._graph_bufs: SconvMetadataOut | None = None
 
     def forward(
         self,
@@ -184,6 +182,9 @@ class ShortConvHybridAttnBackend(BaseAttnBackend):
         self.attn_backend.prepare_metadata(batch)
         if batch.prefill_num_tokens is not None:
             return  # The prefill graph runner refreshes the metadata of its graphs.
+        self._prepare_sconv_metadata(batch)
+
+    def _prepare_sconv_metadata(self, batch: ForwardBatch) -> None:
         cache_indices = self.state_pool.slots(batch.req_pool_indices)
         if batch.is_decode:
             metadata = fused_decode_sconv_metadata(B=batch.padded_size, cache_indices=cache_indices)
@@ -217,35 +218,20 @@ class ShortConvHybridAttnBackend(BaseAttnBackend):
 
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
         self.attn_backend.init_capture_graph(max_seq_len, bs_list)
-        assert self._graph_bufs is None, "Capture already initialized."
-        max_bs, device = max(bs_list), self.state_pool.device
-        self._graph_cache_indices = torch.zeros(max_bs, dtype=torch.int32, device=device)
-        self._graph_bufs = _graph_metadata_out(max_bs, max_bs, device)
-
-    def _refresh_graph_metadata(self, batch: ForwardBatch) -> None:
-        """Refill the static buffers that the decode graphs read."""
-        bufs, bs = self._graph_bufs, batch.padded_size
-        assert bufs is not None and self._graph_cache_indices is not None
-        cache_indices = self._graph_cache_indices[:bs]
-        cache_indices.copy_(self.state_pool.slots(batch.req_pool_indices))
-        metadata = fused_decode_sconv_metadata(
-            B=bs,
-            cache_indices=cache_indices,
-            out=SconvMetadataOut(
-                query_start_loc=bufs["query_start_loc"][: bs + 1],
-                has_initial_state=bufs["has_initial_state"][:bs],
-                cache_mask=bufs["cache_mask"][:bs],
-                safe_idx=bufs["safe_idx"][:bs],
-                cu=bufs["cu"][: bs + 1],
-                si=bufs["si"][:bs],
-            ),
-        )
-        batch.sconv_metadata = InklingShortConvMetadata(cache_indices, *metadata)
 
     def prepare_for_capture(self, batch: ForwardBatch) -> None:
         self.attn_backend.prepare_for_capture(batch)
-        self._refresh_graph_metadata(batch)
 
     def prepare_for_replay(self, batch: ForwardBatch) -> None:
         self.attn_backend.prepare_for_replay(batch)
-        self._refresh_graph_metadata(batch)
+
+    def init_forward_metadata_in_graph(self, batch: ForwardBatch) -> None:
+        self.attn_backend.init_forward_metadata_in_graph(batch)
+        self._prepare_sconv_metadata(batch)
+
+    def init_full_prefill_graph(self, max_req: int, max_tokens: int, max_seq_len: int) -> None:
+        self.attn_backend.init_full_prefill_graph(max_req, max_tokens, max_seq_len)
+
+    def prepare_full_prefill_metadata(self, batch: ForwardBatch, num_tokens: int) -> None:
+        # The prefill graph runner refreshes the convolution metadata of its graphs.
+        self.attn_backend.prepare_full_prefill_metadata(batch, num_tokens)

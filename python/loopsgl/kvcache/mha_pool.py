@@ -127,6 +127,32 @@ class MHAKVCache(BaseKVCachePool):
         if self.device.type == "cuda":
             torch.cuda.current_stream(self.device).synchronize()
 
+    # Host cache: K and V of all layers of a token as one row of bytes.
+    @property
+    def host_row_bytes(self) -> int:
+        return self.cpu_copy_size(1)
+
+    @property
+    def num_host_rows(self) -> int:
+        return self._storage_shape[0]
+
+    def _read_tokens(self, indices: torch.Tensor) -> torch.Tensor:
+        """Return K and V of tokens as [2, layers, tokens, *cpu_row_shape]."""
+        return self._kv_buffer.view(2, self.num_layers, *self._storage_shape)[:, :, indices]
+
+    def _write_tokens(self, indices: torch.Tensor, rows: torch.Tensor) -> None:
+        self._kv_buffer.view(2, self.num_layers, *self._storage_shape)[:, :, indices] = rows
+
+    def read_host_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        rows = self._read_tokens(indices.to(torch.int64)).permute(2, 0, 1, 3, 4)
+        return rows.contiguous().view(torch.uint8).view(len(indices), -1)
+
+    def write_host_rows(self, indices: torch.Tensor, rows: torch.Tensor) -> None:
+        shape = (len(indices), 2, self.num_layers, *self.cpu_row_shape)
+        self._write_tokens(
+            indices.to(torch.int64), rows.view(self.cpu_dtype).view(shape).permute(1, 2, 0, 3, 4)
+        )
+
     @property
     def device(self) -> torch.device:
         return self._device
@@ -278,3 +304,19 @@ class MHAKVCacheMXFP8(MHAKVCache):
         super()._write_rows(kv_index, layer_id, indices, elements)
         words = rows[..., head_dim:].contiguous().view(torch.int32).squeeze(-1)
         self._scale_words(kv_index, layer_id)[self._scale_word_index(indices)] = words
+
+    def _scale_tokens(self) -> torch.Tensor:
+        """The scales as [2, layers, pages, heads, 32-bit words]."""
+        scales = self._scale_buffer
+        return scales.reshape(*scales.shape[:4], -1).view(torch.int32)
+
+    def _read_tokens(self, indices: torch.Tensor) -> torch.Tensor:
+        rows = super()._read_tokens(indices).view(torch.uint8)
+        words = self._scale_tokens()[:, :, *self._scale_word_index(indices)]
+        return torch.cat([rows, words.unsqueeze(-1).view(torch.uint8)], dim=-1)
+
+    def _write_tokens(self, indices: torch.Tensor, rows: torch.Tensor) -> None:
+        head_dim = self._storage_shape[-1]
+        super()._write_tokens(indices, rows[..., :head_dim].contiguous().view(self.dtype))
+        words = rows[..., head_dim:].contiguous().view(torch.int32).squeeze(-1)
+        self._scale_tokens()[:, :, *self._scale_word_index(indices)] = words

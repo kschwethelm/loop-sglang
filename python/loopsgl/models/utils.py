@@ -52,9 +52,8 @@ def build_lm_head(
 ) -> ParallelLMHead:
     """Build the LM head, sharing the embedding's weight when the model ties them.
 
-    Global context: SGLang's tied models use the embedding module itself as the head, which
-    Loop-SGLang's head forward cannot run; a tied head is built on the meta device so it
-    allocates no weight before ParallelLMHead.tie_weights.
+    SGLang's tied models use the embedding module itself as the head. Here a tied head is built
+    on the meta device, so it allocates no weight before ParallelLMHead.tie_weights.
     """
     if not config.tie_word_embeddings:
         return ParallelLMHead(

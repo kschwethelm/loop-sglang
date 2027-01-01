@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, NoReturn
 import torch
 
 from loopsgl.env import ENV
+from loopsgl.kernel.batch import load_token_ids, store_token_ids
 from loopsgl.managers.base_scheduler import BaseScheduler, ForwardInput
 from loopsgl.managers.scheduler_components.batch_result_processor import PendingBatchResult
 from loopsgl.managers.scheduler_components.config import SchedulerConfig
@@ -88,6 +89,7 @@ class Scheduler(BaseScheduler):
             retracted = self.decode_manager.retract_decode(
                 self.cache_manager,
                 self.table_manager,
+                has_chunked_req=self.prefill_manager.has_chunked_req,
                 retraction_backup=(
                     self.retraction_manager.retraction_backup
                     if self.retraction_mode == "offload"
@@ -107,8 +109,11 @@ class Scheduler(BaseScheduler):
                     f"#new_token_ratio: {old_ratio:.4f} -> {new_token_ratio:.4f}"
                 )
 
-        chunked_prefill = any(req.kv.holds_kv for req in self.prefill_manager.pending_list)
-        if not retracted and not chunked_prefill and self.retraction_manager.runnable:
+        if (
+            not retracted
+            and not self.prefill_manager.has_chunked_req
+            and self.retraction_manager.runnable
+        ):
             # CPU restores write KV and token rows that an outstanding forward may still use.
             self.stream.wait_stream(self.model_runner.stream)
             self.retraction_manager.resume_retracted_reqs(new_token_ratio=self.new_token_ratio)
@@ -153,6 +158,7 @@ class Scheduler(BaseScheduler):
             batch.req_pool_indices,
             batch.seq_lens,
             batch.extend_lens,
+            batch.loop_counts,
             batch.positions,
             batch.out_loc,
             *forward_input.input_tuple,
@@ -164,7 +170,7 @@ class Scheduler(BaseScheduler):
         ):
             if tensor is not None:
                 tensor.record_stream(self.model_runner.stream)
-        batch.input_ids = self.token_pool[forward_input.input_tuple]
+        batch.input_ids = load_token_ids(self.token_pool, *forward_input.input_tuple)
         recomputed_tokens = (
             sum(req.extend_len for req in forward_input.reqs if req.is_retracted)
             if batch.is_prefill
@@ -180,7 +186,7 @@ class Scheduler(BaseScheduler):
             for req, is_middle_chunk in zip(forward_input.reqs, forward_input.is_middle_chunks):
                 if not is_middle_chunk:
                     req.is_retracted = False
-        self.token_pool[forward_input.write_tuple] = forward_output.next_tokens_gpu
+        store_token_ids(self.token_pool, *forward_input.write_tuple, forward_output.next_tokens_gpu)
         # Completion must also fence token-row writes before the row can be reused.
         forward_output.copy_done_event.record(self.model_runner.stream)
         self.decode_manager.filter_reqs(forward_input.reqs)

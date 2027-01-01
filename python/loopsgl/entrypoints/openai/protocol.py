@@ -4,7 +4,7 @@
 # requests, messages, content parts, tools, responses and stream chunks, the content-hash check
 # on image URLs, tool_reference content parts, message-level tools, deferred tool loading, the
 # phase and prefix message fields, the root and latest_reminder roles, hidden states, token
-# IDs, meta info, sglext, logprobs, the parent and max_model_len model-card fields, the
+# IDs, meta info, sglext, flat raw logprobs, the parent and max_model_len model-card fields, the
 # multimodal prompt-token details, XGrammar's structural tag format, the DocSplitOptions model,
 # the Kimi-K3 include_internal_content stream option, the Qwen4 record of thinking enabled by
 # an effort, and the request-to-sampling-parameter mapping of the fields that loopsgl rejects.
@@ -187,6 +187,7 @@ class CompletionRequest(PDRoutingFields):
     stop_regex: Optional[Union[str, List[str]]] = None
     no_stop_trim: bool = False
     ignore_eos: bool = False
+    num_loops: Optional[int] = None
     skip_special_tokens: bool = True
     lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None
     session_id: Optional[str] = None
@@ -226,6 +227,31 @@ class CompletionRequest(PDRoutingFields):
         if v is not None and v <= 0:
             raise ValueError("max_tokens must be positive")
         return v
+
+
+class LogProbs(BaseModel):
+    text_offset: List[int] = Field(default_factory=list)
+    token_logprobs: List[Optional[float]] = Field(default_factory=list)
+    tokens: List[str] = Field(default_factory=list)
+    top_logprobs: List[Optional[Dict[str, float]]] = Field(default_factory=list)
+
+
+class TopLogprob(BaseModel):
+    token: str
+    bytes: List[int]
+    logprob: float
+
+
+class ChatCompletionTokenLogprob(BaseModel):
+    token: str
+    bytes: List[int]
+    logprob: float
+    top_logprobs: List[TopLogprob]
+
+
+class ChoiceLogprobs(BaseModel):
+    # build for v1/chat/completions response
+    content: List[ChatCompletionTokenLogprob]
 
 
 class CompletionResponseChoice(BaseModel):
@@ -703,6 +729,7 @@ class ChatCompletionRequest(PDRoutingFields):
     stop_regex: Optional[Union[str, List[str]]] = None
     no_stop_trim: bool = False
     ignore_eos: bool = False
+    num_loops: Optional[int] = None
     continue_final_message: bool = False
     skip_special_tokens: bool = True
     lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None
@@ -913,6 +940,7 @@ class ChatCompletionRequest(PDRoutingFields):
             "ignore_eos": self.ignore_eos,
             "skip_special_tokens": self.skip_special_tokens,
             "sampling_seed": self.seed,
+            "num_loops": self.num_loops,
         }
 
         return sampling_params

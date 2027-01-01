@@ -10,7 +10,11 @@ from typing import Any, List, Tuple
 
 from loopsgl.core import LoopParams
 from loopsgl.distributed import DistributedInfo
-from loopsgl.managers.scheduler_components.config import CDBConfig, SchedulerConfig
+from loopsgl.managers.scheduler_components.config import (
+    HICACHE_WRITE_POLICIES,
+    CDBConfig,
+    SchedulerConfig,
+)
 from loopsgl.models.config import get_and_verify_dtype
 from loopsgl.utils import init_logger
 from loopsgl.utils.hf_transformers import (
@@ -25,6 +29,7 @@ class ServerArgs(SchedulerConfig):
     server_host: str = "127.0.0.1"
     server_port: int = 1919
     silent_output: bool = False
+    completion_template: str | None = None
     default_chat_template_kwargs: dict[str, Any] | None = None
     inkling2_tool_call_author_name_mode: str | None = None
     tool_call_parser: str | None = None
@@ -137,6 +142,14 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         type=str,
         default=ServerArgs.json_model_override_args,
         help="A dictionary in JSON string format used to override default model configurations.",
+    )
+
+    parser.add_argument(
+        "--completion-template",
+        type=str,
+        default=ServerArgs.completion_template,
+        help="The builtin completion template name or the path of the completion template file. "
+        "Used by /v1/completions requests with a suffix, for code completion.",
     )
 
     parser.add_argument(
@@ -258,7 +271,7 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         choices=["depth_indexed", "shared", "last_exited"],
         default=ServerArgs.loop_cache_policy,
         help="KV cache policy for recurrent core layers of looped models. "
-        "Defaults to depth_indexed for CB and last_exited for CDB. "
+        "Defaults to depth_indexed for CB and last_exited for CDB (shared for Dory 2.0). "
         "Prelude and coda layers keep one KV cache slot each. "
         "Depth-indexed gives each loop step its own KV cache slot (only for CB with equal prompt and decode depths). "
         "Shared-cache gives each loop step only one KV cache slot that gets overwritten by each loop step (for CDB and CB). "
@@ -334,6 +347,15 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         dest="max_running_req",
         default=ServerArgs.max_running_req,
         help="The maximum number of running requests.",
+    )
+
+    parser.add_argument(
+        "--schedule-policy",
+        type=str,
+        default=ServerArgs.schedule_policy,
+        choices=["lpm", "fcfs"],
+        help="Order of the waiting requests: first come first serve, or longest cached prefix "
+        "first, which needs the radix cache and may delay requests without a cached prefix.",
     )
 
     parser.add_argument(
@@ -448,9 +470,11 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
 
     parser.add_argument(
         "--cuda-graph-backend-prefill",
-        choices=["breakable", "disabled"],
+        choices=["full", "breakable", "disabled"],
         default=ServerArgs.cuda_graph_backend_prefill,
-        help="Prefill graph backend. Breakable graphs keep attention and logits processing eager.",
+        help="Prefill graph backend. Full graphs capture the whole transformer body and need a model with "
+        "short convolutions, where they are the default. Breakable graphs, the default of other models, "
+        "keep attention eager. Both process logits eagerly.",
     )
     parser.add_argument(
         "--cuda-graph-bs-prefill",
@@ -544,6 +568,40 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
     )
 
     parser.add_argument(
+        "--enable-hierarchical-cache",
+        "--enable-hicache",
+        action="store_true",
+        default=ServerArgs.enable_hierarchical_cache,
+        help="Keep copies of cached prefixes in CPU memory, and load them back when a request "
+        "needs a prefix that was evicted from the GPU.",
+    )
+
+    parser.add_argument(
+        "--hicache-ratio",
+        type=float,
+        default=ServerArgs.hicache_ratio,
+        help="The ratio of the size of the host KV cache memory pool to the size of the device "
+        "pool. Defaults to 2.0, or to what fits in 80%% of the available host memory.",
+    )
+
+    parser.add_argument(
+        "--hicache-size",
+        type=int,
+        default=ServerArgs.hicache_size,
+        help="The size of the host KV cache memory pool in gigabytes per rank, which overrides "
+        "--hicache-ratio.",
+    )
+
+    parser.add_argument(
+        "--hicache-write-policy",
+        type=str,
+        choices=list(HICACHE_WRITE_POLICIES),
+        default=ServerArgs.hicache_write_policy,
+        help="When prefixes are copied to the host: at their insertion (write_through), at their "
+        "second use (write_through_selective), or at their eviction from the GPU (write_back).",
+    )
+
+    parser.add_argument(
         "--swa-full-tokens-ratio",
         type=float,
         default=ServerArgs.swa_full_tokens_ratio,
@@ -557,7 +615,17 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=ServerArgs.max_mamba_cache_size,
         help="The number of state checkpoints that the prefix cache can hold for a model with "
-        "short convolutions. By default three per running request.",
+        "short convolutions or gated delta products. By default three per running request, as far "
+        "as the memory allows.",
+    )
+
+    parser.add_argument(
+        "--mamba-ssm-dtype",
+        type=str,
+        default=ServerArgs.mamba_ssm_dtype,
+        choices=["float32", "bfloat16"],
+        help="The data type of the recurrent states of Dory 2.0. bfloat16 halves their memory and "
+        "speeds up decoding, but its rounding errors add up over long outputs.",
     )
 
     parser.add_argument(

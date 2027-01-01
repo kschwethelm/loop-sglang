@@ -14,18 +14,23 @@ from __future__ import annotations
 import json
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Mapping, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Iterable, Mapping, Optional, Tuple, Union
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from loopsgl.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
 from loopsgl.managers.io_struct import GenerateReqInput
-
-if TYPE_CHECKING:
-    from loopsgl.managers.tokenizer_manager import TokenizerManager
+from loopsgl.managers.tokenizer_manager import TokenizerManager, extend_logprobs
 
 logger = logging.getLogger(__name__)
+
+_LOGPROB_FIELDS = (
+    "input_token_logprobs",
+    "input_top_logprobs",
+    "output_token_logprobs",
+    "output_top_logprobs",
+)
 
 
 # Base class for specific endpoint handlers
@@ -182,6 +187,28 @@ class OpenAIServingBase(ABC):
         )
         return json.dumps({"error": error.model_dump()})
 
+    def _top_logprobs_error(self, field: str, value: Optional[int]) -> Optional[str]:
+        if value is None:
+            return None
+        vocab_size = self.tokenizer_manager.server_args.model_config.vocab_size
+        if not 0 <= value <= vocab_size:
+            return f"{field} must be in [0, {vocab_size}], got {value}."
+        return None
+
+    @staticmethod
+    def _join_reply(ret: Optional[dict[str, Any]], content: dict[str, Any]) -> dict[str, Any]:
+        """Add an incremental reply to the output dict that the earlier ones built."""
+        if ret is None:
+            return content
+        ret["text"] += content["text"]
+        ret["output_ids"] += content["output_ids"]
+        previous, ret["meta_info"] = ret["meta_info"], content["meta_info"]
+        for name in _LOGPROB_FIELDS:
+            if name in previous:
+                previous[name] += content["meta_info"][name]
+                content["meta_info"][name] = previous[name]
+        return ret
+
     async def _generate_request(
         self, adapted_request: GenerateReqInput, raw_request: Request | None
     ) -> AsyncIterator[dict[str, Any]]:
@@ -202,6 +229,13 @@ class OpenAIServingBase(ABC):
                 # Loops: one loop-step count per character of the text, when requested.
                 if reply.incremental_loop_steps is not None:
                     meta_info["loop_steps"] = reply.incremental_loop_steps
+                if adapted_request.return_logprob:
+                    extend_logprobs(
+                        meta_info,
+                        reply,
+                        adapted_request.top_logprobs_num,
+                        self.tokenizer_manager.tokenizer,
+                    )
                 yield {
                     "index": 0,
                     "text": reply.incremental_output,

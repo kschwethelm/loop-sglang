@@ -2018,7 +2018,7 @@ wheels = [
 
 [[package]]
 name = "loopsgl"
-version = "0.2.0.dev2"
+version = "0.2.0.dev3"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
@@ -2035,6 +2035,7 @@ dependencies = [
     { name = "openai" },
     { name = "orjson" },
     { name = "prompt-toolkit" },
+    { name = "psutil" },
     { name = "pyzmq" },
     { name = "sgl-fa3", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "sglang-kernel" },
@@ -2082,6 +2083,7 @@ requires-dist = [
     { name = "orjson", specifier = ">=3.13.0" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3.0.0" },
     { name = "prompt-toolkit" },
+    { name = "psutil", specifier = ">=7.2.2" },
     { name = "pyarrow", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=2.0" },

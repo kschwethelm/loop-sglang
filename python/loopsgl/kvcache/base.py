@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 
@@ -83,7 +83,8 @@ class InsertResult(NamedTuple):
 
 class MatchResult(NamedTuple):
     cuda_handle: BaseCacheHandle
-    # TODO: support HiCache
+    # A longer prefix that is partly in the host cache, if there is one.
+    host_handle: BaseCacheHandle | None = None
 
 
 class BasePrefixCache(ABC):
@@ -102,7 +103,7 @@ class BasePrefixCache(ABC):
         """
 
     @abstractmethod
-    def match_prefix(self, input_ids: torch.Tensor) -> MatchResult:
+    def match_prefix(self, input_ids: torch.Tensor, extra_key: Any = None) -> MatchResult:
         """
         Match prefix and return the indices of the matched prefix in the cache.
         This operation will not modify the cache.
@@ -110,12 +111,15 @@ class BasePrefixCache(ABC):
 
         Args:
             input_ids (torch.Tensor): The input ids to match. Shape: (seq_len,)
+            extra_key: Only prefixes inserted with an equal key match.
         Returns:
             MatchResult: The match result containing the cache handles.
         """
 
     @abstractmethod
-    def insert_prefix(self, input_ids: torch.Tensor, indices: torch.Tensor) -> InsertResult:
+    def insert_prefix(
+        self, input_ids: torch.Tensor, indices: torch.Tensor, extra_key: Any = None
+    ) -> InsertResult:
         """
         Insert a new prefix into the cache.
         This operation will modify the cache.

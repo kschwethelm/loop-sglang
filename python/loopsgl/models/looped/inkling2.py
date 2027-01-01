@@ -13,11 +13,11 @@ import torch
 from loopsgl.core import get_global_ctx
 from loopsgl.distributed import divide, get_tp_info
 from loopsgl.kvcache.sconv_pool import SconvType
+from loopsgl.layers.logits_processor import LogitsProcessor
 from loopsgl.layers.quantization import Inkling2QuantConfig, QuantizationConfig
 from loopsgl.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from loopsgl.model_loader.weight_utils import default_weight_loader
 from loopsgl.utils import add_prefix, nvtx_annotate
-from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
 from torch import nn
 
 from ..inkling_common.inkling2_attn import (
@@ -321,26 +321,13 @@ def _verify_config(config: ModelConfig, hf_config: PretrainedConfig) -> None:
             raise ValueError(f"Inkling2 requires {name}={value!r}")
 
 
-class Inkling2LMHead(ParallelLMHead):
-    """Compute soft-capped FP32 logits over the valid token ids of the padded vocabulary."""
+class Inkling2LogitsProcessor(LogitsProcessor):
+    """Compute soft-capped FP32 logits, masking the padding of the vocabulary."""
 
-    def __init__(
-        self,
-        num_embeddings: int,
-        embedding_dim: int,
-        *,
-        valid_vocab_size: int,
-        final_logit_softcapping: float,
-        prefix: str = "",
-    ) -> None:
-        super().__init__(num_embeddings, embedding_dim, prefix=prefix)
+    def __init__(self, hf_config: PretrainedConfig, valid_vocab_size: int) -> None:
+        super().__init__(hf_config)
+        self.use_fp32_lm_head_output = True
         self.valid_vocab_size = valid_vocab_size
-        self.final_logit_softcapping = final_logit_softcapping
-
-    def project(self, x: torch.Tensor) -> torch.Tensor:
-        logits = self.gather_logits(torch.mm(x, self.weight.T, out_dtype=torch.float32))
-        softcap_inplace_logits(logits, self.final_logit_softcapping)
-        return logits[:, : self.valid_vocab_size].contiguous()
 
 
 class Inkling2LoopForConditionalGeneration(BaseLoopedForCausalLM):
@@ -361,13 +348,12 @@ class Inkling2LoopForConditionalGeneration(BaseLoopedForCausalLM):
         self.quant_config = quant_config
         self.model = Inkling2LoopModel(config, quant_config, prefix=add_prefix("model.llm", prefix))
         hf_config = self.model.hf_config
-        self.lm_head = Inkling2LMHead(
+        self.lm_head = ParallelLMHead(
             hf_config.vocab_size,
             hf_config.hidden_size,
-            valid_vocab_size=config.vocab_size,
-            final_logit_softcapping=hf_config.final_logit_softcapping,
             prefix=add_prefix("model.llm.unembed", prefix),
         )
+        self.logits_processor = Inkling2LogitsProcessor(hf_config, config.vocab_size)
 
     def map_weight_name(self, name: str) -> str | None:
         name = name.removeprefix("model.")

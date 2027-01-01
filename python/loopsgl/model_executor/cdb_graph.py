@@ -7,10 +7,11 @@ from tqdm import tqdm
 
 from loopsgl.core import ForwardBatch, get_global_ctx
 from loopsgl.distributed import get_tp_info
+from loopsgl.layers.logits_processor import LogitsProcessorOutput
 from loopsgl.models import BaseLLMModel
 from loopsgl.utils import init_logger
 
-from .graph import GraphCaptureBuffer, GraphRunner
+from .graph import GraphCaptureBuffer, GraphRunner, copy_fields
 
 if TYPE_CHECKING:
     from .cdb_model_runner import CDBModelRunner
@@ -26,13 +27,16 @@ class CDBGraphRunner(GraphRunner):
         self.model_runner = model_runner
         super().__init__(**kwargs)
 
-    def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel) -> None:
+    def _capture_graphs(self, max_seq_len: int, model: BaseLLMModel) -> None:
         self.graph_map: dict[tuple[Phase, int], torch.cuda.CUDAGraph] = {}
         if not self.max_graph_bs:
             logger.info_rank0("CDB CUDA graphs are disabled")
             return
         self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list)
-        self.buffer = GraphCaptureBuffer.init(self.max_graph_bs, vocab_size, self.device)
+        max_loops = model.max_request_loops
+        self.buffer = GraphCaptureBuffer.init(
+            self.max_graph_bs, model.logits_processor.vocab_size, self.device, max_loops
+        )
         self.next_tokens = torch.empty(self.max_graph_bs, dtype=torch.int32, device=self.device)
         self.slots = self.model_runner.padding_state_slots[: self.max_graph_bs].clone()
         self.depths = torch.zeros(self.max_graph_bs, dtype=torch.int32, device=self.device)
@@ -42,7 +46,6 @@ class CDBGraphRunner(GraphRunner):
             else None
         )
         torch.cuda.synchronize(self.device)
-        pool = None
         for size in tqdm(
             reversed(self.graph_bs_list),
             total=len(self.graph_bs_list),
@@ -58,6 +61,8 @@ class CDBGraphRunner(GraphRunner):
                 extend_lens=self.padding_seq_lens[:size],
                 seq_lens_cpu=(1,) * size,
                 extend_lens_cpu=(1,) * size,
+                loop_counts=None if max_loops is None else self.buffer.loop_counts[:size],
+                loop_counts_cpu=None if max_loops is None else (1,) * size,
             )
             self.buffer.set_batch(batch)
             phases: list[Phase] = ["prelude", "core", "coda"]
@@ -67,13 +72,13 @@ class CDBGraphRunner(GraphRunner):
                 model_phase = "coda" if phase == "coda_prelude" else phase
                 if self.model_runner.model.model.phase_uses_attention(model_phase):
                     self.attn_backend.prepare_for_capture(batch)
+                # The fused boundary only takes the argmax.
+                batch.logits_in_lm_head_dtype = phase == "coda_prelude"
                 graph = torch.cuda.CUDAGraph()
                 with get_global_ctx().forward_batch(batch):
                     self._run_phase(phase, size)
-                    with torch.cuda.graph(graph, pool=pool, stream=self.stream):
+                    with torch.cuda.graph(graph, pool=self.pool, stream=self.stream):
                         self._run_phase(phase, size)
-                if pool is None:
-                    pool = graph.pool()
                 self.graph_map[phase, size] = graph
         logger.info_rank0(f"Captured CDB phase graphs for sizes: {self.graph_bs_list}")
 
@@ -83,16 +88,16 @@ class CDBGraphRunner(GraphRunner):
             model_phase, self.slots[:size], self.depths[:size]
         )
         if phase == "core" and output is not None:
-            assert self.gates is not None
+            assert self.gates is not None and isinstance(output, torch.Tensor)
             self.gates[:size].copy_(output)
         elif phase == "coda_prelude":
-            assert output is not None
+            assert isinstance(output, LogitsProcessorOutput)
             self.model_runner._write_greedy_prelude(
-                output, self.slots[:size], self.next_tokens[:size]
+                output.next_token_logits, self.slots[:size], self.next_tokens[:size]
             )
         elif phase == "coda":
-            assert output is not None
-            self.buffer.logits[:size].copy_(output)
+            assert isinstance(output, LogitsProcessorOutput)
+            assert output.next_token_logits.data_ptr() == self.buffer.logits.data_ptr()
 
     def replay_phase(
         self,
@@ -100,7 +105,7 @@ class CDBGraphRunner(GraphRunner):
         batch: ForwardBatch,
         slots: torch.Tensor,
         depths: torch.Tensor,
-    ) -> torch.Tensor | None:
+    ) -> torch.Tensor | LogitsProcessorOutput | None:
         if not self.can_use_cuda_graph(batch):
             raise ValueError("Phase batch cannot use a captured graph")
         size = batch.padded_size
@@ -112,8 +117,12 @@ class CDBGraphRunner(GraphRunner):
         model_phase = "coda" if phase == "coda_prelude" else phase
         uses_attention = self.model_runner.model.model.phase_uses_attention(model_phase)
         if uses_attention:
-            self.buffer.positions[:size].copy_(batch.positions)
-            self.buffer.out_loc[:size].copy_(batch.out_loc)
+            copy_fields(
+                [self.buffer.positions[:size], self.buffer.out_loc[:size]],
+                [batch.positions, batch.out_loc],
+            )
+        if phase != "prelude":
+            self.buffer.copy_loop_counts(batch)
         self.slots[: batch.size].copy_(slots)
         if phase == "core":
             self.depths[: batch.size].copy_(depths)
@@ -131,8 +140,8 @@ class CDBGraphRunner(GraphRunner):
         if phase == "coda_prelude":
             return self.next_tokens[: batch.size]
         if phase == "coda":
-            return self.buffer.logits[: batch.size]
+            return LogitsProcessorOutput(next_token_logits=self.buffer.logits[: batch.size])
         return None
 
-    def replay(self, batch: ForwardBatch) -> torch.Tensor:
+    def replay(self, batch: ForwardBatch) -> LogitsProcessorOutput:
         raise RuntimeError("CDB decode requires an explicit model phase")

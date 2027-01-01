@@ -76,6 +76,10 @@ def _fused_metadata_kernel_general(
     cu_seqlens_q,
     page_table,
     page_table_stride: tl.constexpr,
+    swa_page_table,
+    full_to_swa_index_mapping,
+    out_loc,
+    swa_out_loc,
     batch_size,
     max_seq_pages,
     page_size: tl.constexpr,
@@ -85,6 +89,10 @@ def _fused_metadata_kernel_general(
 ):
     pid_b = tl.program_id(0)
     pid_c = tl.program_id(1)
+    if swa_out_loc is not None:
+        if pid_c == 0:
+            location = tl.load(out_loc + pid_b).to(tl.int64)
+            tl.store(swa_out_loc + pid_b, tl.load(full_to_swa_index_mapping + location))
     # SGLang fuses the prefix sum and row gathering in a single launch.
     if pid_b == 0 and pid_c == 0:
         acc_k = 0
@@ -120,6 +128,15 @@ def _fused_metadata_kernel_general(
         mask=mask,
         cache_modifier=".cg",
     )
+    if swa_page_table is not None:
+        # The first token slot of each page locates its window page.
+        swa_locations = tl.load(full_to_swa_index_mapping + locations, mask=mask, other=0)
+        tl.store(
+            swa_page_table + pid_b * page_table_stride + cols,
+            swa_locations // page_size,
+            mask=mask,
+            cache_modifier=".cg",
+        )
 
 
 def normal_decode_set_metadata(
@@ -133,11 +150,16 @@ def normal_decode_set_metadata(
     seq_len_delta: int,
     page_size: int,
     cu_seqlens_q: torch.Tensor,
+    swa_page_table: torch.Tensor | None = None,
+    full_to_swa_index_mapping: torch.Tensor | None = None,
+    out_loc: torch.Tensor | None = None,
+    swa_out_loc: torch.Tensor | None = None,
 ) -> None:
     """Fill decode metadata in place, leaving page-table tails untouched.
 
     Attention consumers must bound each row by cache_seqlens_int32.
     Output buffers can be eager buffers or the buffers used by captured graphs.
+    full_to_swa_index_mapping translates token slots for swa_page_table and swa_out_loc.
     """
     _set_metadata(
         cache_seqlens_int32,
@@ -152,6 +174,10 @@ def normal_decode_set_metadata(
         seq_len_delta,
         page_size,
         is_decode=True,
+        swa_page_table=swa_page_table,
+        full_to_swa_index_mapping=full_to_swa_index_mapping,
+        out_loc=out_loc,
+        swa_out_loc=swa_out_loc,
     )
 
 
@@ -166,6 +192,8 @@ def extend_set_metadata(
     seq_lens: torch.Tensor,
     extend_lens: torch.Tensor,
     page_size: int,
+    swa_page_table: torch.Tensor | None = None,
+    full_to_swa_index_mapping: torch.Tensor | None = None,
 ) -> None:
     """Prepare variable-length prefill metadata, including cached prefixes."""
     _set_metadata(
@@ -181,6 +209,8 @@ def extend_set_metadata(
         0,
         page_size,
         is_decode=False,
+        swa_page_table=swa_page_table,
+        full_to_swa_index_mapping=full_to_swa_index_mapping,
     )
 
 
@@ -198,10 +228,18 @@ def _set_metadata(
     page_size: int,
     *,
     is_decode: bool,
+    swa_page_table: torch.Tensor | None = None,
+    full_to_swa_index_mapping: torch.Tensor | None = None,
+    out_loc: torch.Tensor | None = None,
+    swa_out_loc: torch.Tensor | None = None,
 ) -> None:
     assert page_size > 0 and 0 < max_seq_pages <= page_table.shape[1]
     assert req_to_token.stride(1) == page_table.stride(1) == 1
     assert seq_lens.is_contiguous() and req_pool_indices.is_contiguous()
+    if swa_page_table is not None:
+        assert full_to_swa_index_mapping is not None
+        assert swa_page_table.shape == page_table.shape
+        assert swa_page_table.stride() == page_table.stride()
     batch_size = cache_seqlens.numel()
     _fused_metadata_kernel_general[(batch_size, triton.cdiv(max_seq_pages, 256))](
         seq_lens,
@@ -214,6 +252,10 @@ def _set_metadata(
         cu_seqlens_q,
         page_table,
         page_table.stride(0),
+        swa_page_table,
+        full_to_swa_index_mapping,
+        out_loc,
+        swa_out_loc,
         batch_size,
         max_seq_pages,
         page_size,

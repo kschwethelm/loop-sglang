@@ -144,3 +144,51 @@ def prepare_batch_inputs(
     batch.positions = positions
     batch.out_loc = out_loc
     return req_mapping, positions
+
+
+@triton.jit(do_not_specialize_on_alignment=["rows", "positions", "output"])
+def _load_token_ids(
+    token_pool, rows, positions, output, num_tokens, stride: tl.constexpr, BLOCK: tl.constexpr
+):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = index < num_tokens
+    row = tl.load(rows + index, mask=mask, other=0).to(tl.int64)
+    token = tl.load(token_pool + row * stride + tl.load(positions + index, mask=mask, other=0))
+    tl.store(output + index, token, mask=mask)
+
+
+def load_token_ids(
+    token_pool: torch.Tensor, rows: torch.Tensor, positions: torch.Tensor
+) -> torch.Tensor:
+    """Return token_pool[rows, positions] for int32 indices, in one launch."""
+    output = torch.empty_like(positions)
+    if len(positions):
+        _load_token_ids[(triton.cdiv(len(positions), 128),)](
+            token_pool, rows, positions, output, len(positions), token_pool.stride(0), BLOCK=128
+        )
+    return output
+
+
+@triton.jit(do_not_specialize_on_alignment=["rows", "positions", "tokens"])
+def _store_token_ids(
+    token_pool, rows, positions, tokens, num_tokens, stride: tl.constexpr, BLOCK: tl.constexpr
+):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = index < num_tokens
+    row = tl.load(rows + index, mask=mask, other=0).to(tl.int64)
+    position = tl.load(positions + index, mask=mask, other=-1)
+    token = tl.load(tokens + index, mask=mask, other=0)
+    tl.store(token_pool + row * stride + position, token, mask=position >= 0)
+
+
+def store_token_ids(
+    token_pool: torch.Tensor, rows: torch.Tensor, positions: torch.Tensor, tokens: torch.Tensor
+) -> None:
+    """Assign token_pool[rows, positions] = tokens in one launch, skipping negative positions."""
+    assert tokens.dtype == rows.dtype == positions.dtype == torch.int32
+    # The kernel reads its inputs with a stride of one.
+    assert all(t.is_contiguous() for t in (rows, positions, tokens))
+    if len(tokens):
+        _store_token_ids[(triton.cdiv(len(tokens), 128),)](
+            token_pool, rows, positions, tokens, len(tokens), token_pool.stride(0), BLOCK=128
+        )

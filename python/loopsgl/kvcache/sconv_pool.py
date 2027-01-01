@@ -1,17 +1,16 @@
-# Adapted from SGLang v1.0.1: the conv states of MambaPool in
-# python/sglang/srt/mem_cache/memory_pool.py.
+# Adapted from SGLang v1.0.1: MambaPool in python/sglang/srt/mem_cache/memory_pool.py.
 # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
 # Global context: the slots of running requests follow from the request pool index, so only the
-# checkpoints of the prefix cache need an allocator. A looped layer keeps one state per visit, at
-# the index of the KV cache layer of that visit.
-# Removed features: SSM states and speculative decoding.
+# checkpoints of the prefix cache need an allocator. A looped layer keeps one state per visit. For
+# short convolutions, it has the index of the KV cache layer of that visit.
+# Removed features: speculative decoding.
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import List
+from typing import List, NamedTuple
 
 import torch
 
@@ -47,44 +46,68 @@ class SconvCheckpoints:
     decode_dst: List[int] = field(default_factory=list)
 
 
-class SconvStatePool:
-    """The last inputs of every short convolution, for each request and prefix-cache checkpoint.
+class GDPStateType(IntEnum):
+    SSM = 0
+    CONV = 1
 
+
+class LayerSpan(NamedTuple):
+    """The slots of the rows of a batch in the states of num_layers consecutive layers."""
+
+    num_layers: int
+    state_indices: torch.Tensor
+
+
+class RecurrentStatePool:
+    """Fixed-size layer states, for each request and prefix-cache checkpoint.
+
+    Every stream of the pool holds one state of the same shape per layer visit and slot.
     Slot 0 belongs to no request: the padding rows of decode graphs carry it, and the kernels skip it.
-    The slots of the requests follow, and then those of the checkpoints.
+    The slots of the requests follow, and then those of the checkpoints. A prefill can write a
+    checkpoint after a multiple of checkpoint_grid of its tokens, and after min_checkpoint_tokens.
     """
 
     def __init__(
         self,
         num_layers: int,
         max_running_req: int,
-        kernel_size: int,
-        dims: Mapping[SconvType, int],
-        dtype: torch.dtype,
+        shapes: Mapping[IntEnum, tuple[int, ...]],
+        dtypes: Mapping[IntEnum, torch.dtype],
         device: torch.device,
         num_checkpoints: int = 0,
+        checkpoint_grid: int = 1,
+        min_checkpoint_tokens: int = 1,
     ) -> None:
+        self.checkpoint_grid = checkpoint_grid
+        self.min_checkpoint_tokens = min_checkpoint_tokens
         self.num_request_slots = max_running_req + 1
         self.num_checkpoints = num_checkpoints
         self.num_slots = self.num_request_slots + num_checkpoints
-        self.kernel_size = kernel_size
         self.free_slots: List[int] = list(range(self.num_request_slots, self.num_slots))
         self.device = device
         self._states = {
             stream: torch.zeros(
-                (num_layers, self.num_slots, kernel_size - 1, dim), dtype=dtype, device=device
+                (num_layers, self.num_slots, *shape), dtype=dtypes[stream], device=device
             )
-            for stream, dim in dims.items()
+            for stream, shape in shapes.items()
         }
 
-    def state(self, stream: SconvType, layer_id: int) -> torch.Tensor:
-        """Return one stream of a layer as [slots, kernel_size - 1, dim]."""
-        return self._states[stream][layer_id]
+    def state(self, stream: IntEnum, layer_id: int, num_layers: int = 1) -> torch.Tensor:
+        """Return one stream of a layer as [slots, *shape], followed by the slots of the next
+        layers for num_layers > 1."""
+        return self._states[stream][layer_id : layer_id + num_layers].flatten(0, 1)
 
     def slots(self, req_pool_indices: torch.Tensor) -> torch.Tensor:
         """Map request pool indices to slots, and the padding request, whose index is the last,
         to slot 0."""
         return ((req_pool_indices + 1) % self.num_request_slots).to(torch.int32)
+
+    def layer_span(
+        self, slots: torch.Tensor, layer_offsets: torch.Tensor, max_offset: int
+    ) -> LayerSpan:
+        """Address the states of rows that are at different layers, layer_offsets after a first
+        one. Padding rows must have offset 0 to keep slot 0."""
+        return LayerSpan(max_offset + 1, slots + layer_offsets.to(slots.dtype) * self.num_slots)
 
     def request_slot(self, req_pool_idx: int) -> int:
         return (req_pool_idx + 1) % self.num_request_slots
@@ -105,6 +128,28 @@ class SconvStatePool:
         src_slots, dst_slots = make_device_tensor([src, dst], torch.int64, self.device)
         for state in self._states.values():
             state[:, dst_slots] = state[:, src_slots]
+
+    # Host cache: all states of a slot as one row of bytes.
+    @property
+    def host_row_bytes(self) -> int:
+        return self.cpu_copy_size
+
+    @property
+    def num_host_rows(self) -> int:
+        return self.num_checkpoints
+
+    def read_host_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        rows = [
+            state[:, indices].transpose(0, 1).reshape(len(indices), -1).view(torch.uint8)
+            for state in self._states.values()
+        ]
+        return torch.cat(rows, dim=1)
+
+    def write_host_rows(self, indices: torch.Tensor, rows: torch.Tensor) -> None:
+        sizes = [state.nbytes // self.num_slots for state in self._states.values()]
+        for state, part in zip(self._states.values(), rows.split(sizes, dim=1), strict=True):
+            shape = (len(indices), state.shape[0], *state.shape[2:])
+            state[:, indices] = part.clone().view(state.dtype).view(shape).transpose(0, 1)
 
     @property
     def nbytes(self) -> int:
@@ -132,3 +177,29 @@ class SconvStatePool:
             offset += target.nbytes
         if self.device.type == "cuda":
             torch.cuda.current_stream(self.device).synchronize()
+
+
+class SconvStatePool(RecurrentStatePool):
+    """The last inputs of every short convolution, as [slots, kernel_size - 1, dim] per layer."""
+
+    def __init__(
+        self,
+        num_layers: int,
+        max_running_req: int,
+        kernel_size: int,
+        dims: Mapping[SconvType, int],
+        dtype: torch.dtype,
+        device: torch.device,
+        num_checkpoints: int = 0,
+    ) -> None:
+        self.kernel_size = kernel_size
+        super().__init__(
+            num_layers,
+            max_running_req,
+            {stream: (kernel_size - 1, dim) for stream, dim in dims.items()},
+            dict.fromkeys(dims, dtype),
+            device,
+            num_checkpoints,
+            # The states are the last inputs, which the prefill must hold.
+            min_checkpoint_tokens=kernel_size - 1,
+        )

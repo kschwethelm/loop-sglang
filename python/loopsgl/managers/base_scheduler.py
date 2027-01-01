@@ -9,6 +9,7 @@ import torch
 from loopsgl.core import ForwardBatch, Req
 from loopsgl.env import ENV
 from loopsgl.kernel.batch import prepare_batch_inputs
+from loopsgl.kvcache.host_memory import available_host_memory_bytes
 from loopsgl.layers.logits_processor import LogitsMetadata
 from loopsgl.managers.io_struct import (
     AbortReq,
@@ -98,6 +99,23 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             sliding_window_size=self.model_runner.sliding_window_size,
             sconv_state_pool=self.model_runner.sconv_state_pool,
         )
+        if config.enable_hierarchical_cache:
+            # Every rank must hold the same rows. The minimum also waits until all have measured.
+            available = torch.tensor(available_host_memory_bytes() // config.tp_info.size)
+            if config.tp_info.size > 1:
+                torch.distributed.all_reduce(
+                    available,
+                    op=torch.distributed.ReduceOp.MIN,
+                    group=self.model_runner.tp_cpu_group,
+                )
+            hicache_bytes = self.cache_manager.init_hicache(
+                (self.stream, self.model_runner.stream),
+                available_bytes=int(available),
+                ratio=config.hicache_ratio,
+                size_gb=config.hicache_size,
+                write_policy=config.hicache_write_policy,
+            )
+            logger.info_rank0(f"Host KV cache: {hicache_bytes / 1024**3:.2f} GiB per rank")
         self.decode_manager = self._create_decode_manager()
         self.init_new_token_ratio_tracker()
         self.retraction_mode = config.retraction_mode
@@ -115,6 +133,7 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             watermark=config.watermark,
             reserve_decode=self.retraction_mode != "none",
             chunk_budget=config.prefill_chunk_budget,
+            schedule_policy=config.schedule_policy,
         )
         self.retraction_manager = RetractionManager(
             kv_cache=self.model_runner.kv_cache,
@@ -185,16 +204,17 @@ class BaseScheduler(SchedulerIOMixin, ABC):
         return self.new_token_ratio_tracker.current
 
     def update_new_token_ratio_after_retract(self) -> Tuple[float, float]:
-        """Re-estimate the ratio from the decode requests a retraction kept.
+        """Re-estimate the ratio from the decode requests a retraction kept, if any.
 
         Returns the old and the new ratio.
         """
         old_ratio = self.new_token_ratio_tracker.current
-        self.new_token_ratio_tracker.current = (
-            NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
-                list(self.decode_manager.running_reqs)
+        if self.decode_manager.runnable:
+            self.new_token_ratio_tracker.current = (
+                NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
+                    list(self.decode_manager.running_reqs)
+                )
             )
-        )
         return old_ratio, self.new_token_ratio_tracker.current
 
     def is_fully_idle(self) -> bool:
@@ -240,7 +260,13 @@ class BaseScheduler(SchedulerIOMixin, ABC):
         result.output.copy_done_event.synchronize()
         if result.forward_input.batch.is_prefill and self.metadata_ready is not None:
             # A lookahead forward must snapshot rows before prefix insertion remaps them.
-            torch.cuda.current_stream(self.device).wait_event(self.metadata_ready)
+            stream = torch.cuda.current_stream(self.device)
+            if self.cache_manager.version_pool is None:
+                stream.wait_event(self.metadata_ready)
+            else:
+                # Each loop step reads the version map again, and a duplicate that insertion
+                # frees can get new versions while the forward still runs.
+                stream.wait_stream(self.model_runner.stream)
         reply = self.batch_result_processor.process_batch_result(
             result.forward_input, result.output, result.loop_steps
         )
@@ -357,7 +383,11 @@ class BaseScheduler(SchedulerIOMixin, ABC):
         req.kv.reset_device_state()
 
     def _prepare_batch(
-        self, batch: ScheduleBatch, *, prepare_sampling: bool = True
+        self,
+        batch: ScheduleBatch,
+        *,
+        prepare_sampling: bool = True,
+        prepare_checkpoints: bool = True,
     ) -> ForwardInput:
         """Allocate KV and snapshot batch metadata without advancing decode lengths."""
         from loopsgl.model_executor.sample import make_device_tensor
@@ -376,7 +406,8 @@ class BaseScheduler(SchedulerIOMixin, ABC):
         batch.count_batch_idx()
         batch.prepare(self.model_runner.sampler, prepare_sampling=prepare_sampling)
         forward_batch = batch.get_forward_batch()
-        forward_batch.sconv_checkpoints = batch.prepare_sconv_checkpoints(self.cache_manager)
+        if prepare_checkpoints:
+            forward_batch.sconv_checkpoints = batch.prepare_sconv_checkpoints(self.cache_manager)
         self.model_runner.graph_runner.pad_batch(forward_batch)
         input_mapping = prepare_batch_inputs(forward_batch, self.model_runner.page_table)
         if batch.is_prefill:

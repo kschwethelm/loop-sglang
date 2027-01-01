@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
 # Removed features: every adapter except Inkling 2's, wire formats other than OpenAI's, the
 # Responses and Messages APIs, native request encoders and text parsers, encoding backends,
-# media, response formats rendered into prompts, uncounted prompt tokens, logprobs and the
+# media, response formats rendered into prompts, uncounted prompt tokens and the
 # selection of new ids from cumulative output ids. The structs are dataclasses.
 """Unregistered chat encoding specs retain the existing serving branches;
 concrete adapters load only when selected."""
@@ -45,6 +45,7 @@ class ChatEncodingOutputAdapter(Protocol):
         parser_dict: dict[int, Any],
         has_tool_calls: dict[int, bool],
         finish_reason_type: Optional[str],
+        choice_logprobs: Optional[dict[str, Any]],
         usage: Optional[dict[str, Any]],
     ) -> list[str]: ...
 
@@ -71,12 +72,13 @@ def token_output_sse_chunks(
     model: str,
     index: int,
     usage: Optional[dict[str, Any]],
+    logprobs: Optional[dict[str, Any]],
     reasoning: str,
     content: str,
     tool_calls: list[ToolCall],
 ) -> list[str]:
     """One streamed step of a token-level output parser: a reasoning chunk, a content
-    chunk, then one chunk per tool call."""
+    chunk, then one chunk per tool call; the step's logprobs ride on the first."""
     from loopsgl.entrypoints.openai.protocol import (
         ChatCompletionResponseStreamChoice,
         ChatCompletionStreamResponse,
@@ -93,9 +95,11 @@ def token_output_sse_chunks(
     }
     chunks = []
     if reasoning:
-        chunks.append(build_sse_content(reasoning_content=reasoning, **fields))
+        chunks.append(build_sse_content(reasoning_content=reasoning, logprobs=logprobs, **fields))
+        logprobs = None
     if content:
-        chunks.append(build_sse_content(content=content, **fields))
+        chunks.append(build_sse_content(content=content, logprobs=logprobs, **fields))
+        logprobs = None
     for tool_call in tool_calls:
         chunk = ChatCompletionStreamResponse(
             id=chunk_id,
@@ -111,6 +115,8 @@ def token_output_sse_chunks(
             usage=usage,
         )
         chunks.append(f"data: {chunk.model_dump_json()}\n\n")
+    if logprobs is not None:
+        chunks.append(build_sse_content(logprobs=logprobs, **fields))
     return chunks
 
 

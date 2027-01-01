@@ -14,10 +14,10 @@ from loopsgl.env import ENV
 from loopsgl.kvcache.advance import retire_window_rows
 from loopsgl.kvcache.allocator.swa import SWATokenToKVPoolAllocator
 from loopsgl.kvcache.base import RetractionBackup
-from loopsgl.kvcache.hybrid_radix_cache import HybridRadixCacheHandle
 from loopsgl.kvcache.prefill_budget import estimate_swa_kv_tokens
 from loopsgl.kvcache.sconv_pool import SconvStatePool, SconvType
 from loopsgl.kvcache.swa_memory_pool import SWAKVPool
+from loopsgl.kvcache.unified_radix_cache import UnifiedCacheHandle
 from loopsgl.managers.schedule_batch import ScheduleBatch
 from loopsgl.managers.scheduler_components.cache import CacheManager
 from loopsgl.managers.scheduler_components.decode import DecodeManager
@@ -510,7 +510,7 @@ def test_evict_parked_prefill_swa_reclaims_idle_chunks_only() -> None:
 def test_hybrid_radix_decode_releases_expired_prefix_window_locks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Decode window eviction unlocks expired HybridRadixCache prefix pages."""
+    """Decode window eviction unlocks expired UnifiedRadixCache prefix pages."""
     monkeypatch.setattr(ENV.SWA_EVICTION_INTERVAL, "value", 4)
     page_size, window = 4, 8
     pool, allocator = _make_allocator(page_size, size=64, size_swa=32)
@@ -544,7 +544,7 @@ def test_hybrid_radix_decode_releases_expired_prefix_window_locks(
     # Match the 16-token prefix (lock_start = 8, cached_len = 16) and decode to seqlen = 21.
     req = Req(1, torch.arange(1, 18, dtype=torch.int32), SamplingParams(max_new_tokens=16))
     handle = cm.match_req(req).cuda_handle
-    assert isinstance(handle, HybridRadixCacheHandle)
+    assert isinstance(handle, UnifiedCacheHandle)
     assert handle.cached_len == 16 and handle.swa_lock_start == 8
     cm.lock(handle)
     req.kv.cache_handle = handle
@@ -563,9 +563,9 @@ def test_hybrid_radix_decode_releases_expired_prefix_window_locks(
     # At seqlen=21, window=8: floor is 21 - 1 - 8 = 12, which is >= lock_start (8) + interval (4).
     batch = ScheduleBatch(reqs=[req], phase="decode")
     batch.maybe_evict_swa(cm, launches_before_result=False, chunked_prefill_size=0)
-    assert isinstance(req.kv.cache_handle, HybridRadixCacheHandle)
+    assert isinstance(req.kv.cache_handle, UnifiedCacheHandle)
     assert req.kv.cache_handle.swa_lock_start == 12
-    assert cm.hybrid_cache is not None
-    assert cm.hybrid_cache.swa_size_info.protected_size == 4
+    assert cm.hybrid_cache is not None and cm.hybrid_cache.swa is not None
+    assert cm.hybrid_cache.swa.protected_size == 4
     cm.release_req(req)
     cm.clear()

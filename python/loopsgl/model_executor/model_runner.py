@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import timedelta
 from functools import partial
 from typing import Any, NamedTuple, Tuple
@@ -12,8 +13,13 @@ from loopsgl.core import Context, ForwardBatch, Req, SamplingParams, set_global_
 from loopsgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
 from loopsgl.kvcache import create_kvcache_pool, create_token_to_kv_pool_allocator
 from loopsgl.kvcache.mha_pool import MHAKVCacheMXFP8
-from loopsgl.kvcache.sconv_pool import SconvStatePool, sconv_track_interval
-from loopsgl.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+from loopsgl.kvcache.sconv_pool import (
+    GDPStateType,
+    RecurrentStatePool,
+    SconvStatePool,
+    sconv_track_interval,
+)
+from loopsgl.layers.logits_processor import LogitsProcessorOutput
 from loopsgl.model_loader import get_model
 from loopsgl.models.looped.base import BaseLoopedModel
 from loopsgl.moe import create_moe_backend
@@ -28,6 +34,7 @@ logger = init_logger(__name__)
 
 # As in SGLang's kv_cache_configurator.py.
 MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO = 3
+MAMBA_FULL_MEMORY_RATIO = 0.9
 
 
 class ForwardOutput(NamedTuple):
@@ -78,7 +85,7 @@ class ModelRunner:
         if config.model_config.is_moe:
             self.ctx.moe_backend = self.moe_backend = create_moe_backend(config.moe_backend)
         self._init_hybrid_swa(config)
-        self._init_sconv_states(config)
+        self._init_recurrent_states(config, init_free_memory)
         self._init_runtime_buffers(config, init_free_memory)
         self.prefill_graph_runner = PrefillGraphRunner(
             model=self.model,
@@ -133,7 +140,13 @@ class ModelRunner:
         self.ctx.attn_backend = self.attn_backend = create_attention_backend(
             config.attention_backend, config.model_config
         )
-        if self.sconv_state_pool is not None:
+        if config.model_config.has_gdp_state:
+            from loopsgl.attention.gdp_backend import GDPHybridAttnBackend
+
+            self.ctx.attn_backend = self.attn_backend = GDPHybridAttnBackend(
+                self.attn_backend, self.sconv_state_pool, self.model.model.num_householder
+            )
+        elif self.sconv_state_pool is not None:
             from loopsgl.attention.inkling_sconv_backend import ShortConvHybridAttnBackend
 
             self.ctx.attn_backend = self.attn_backend = ShortConvHybridAttnBackend(
@@ -155,6 +168,7 @@ class ModelRunner:
         self.dummy_req.device_len = 1
         self.dummy_req.kv.req_pool_idx = config.max_running_req
         self.page_table[self.dummy_req.kv.req_pool_idx].zero_()  # point to padding slot 0
+        self.prefill_graph_runner.capture_full(self.attn_backend, aligned_max_seq_len)
         self.graph_runner = self._create_graph_runner(
             stream=self.stream,
             device=self.device,
@@ -164,8 +178,8 @@ class ModelRunner:
             cuda_graph_max_bs=config.cuda_graph_max_bs,
             free_memory=init_free_memory,
             max_seq_len=aligned_max_seq_len,
-            vocab_size=config.model_config.vocab_size,
             dummy_req=self.dummy_req,
+            pool=self.prefill_graph_runner.pool,
         )
 
     def _init_hybrid_swa(self, config: EngineConfig) -> None:
@@ -200,11 +214,53 @@ class ModelRunner:
         self.is_hybrid_swa = True
         self.swa_attention_layer_ids, self.full_attention_layer_ids = swa_ids, full_ids
 
+    def _init_recurrent_states(self, config: EngineConfig, free_memory: int) -> None:
+        """Allocate the recurrent layer states before computing the KV memory budget."""
+        self.sconv_state_pool: RecurrentStatePool | None = None
+        if config.model_config.has_gdp_state:
+            self._init_gdp_states(config, free_memory)
+        elif config.model_config.has_sconv_state:
+            self._init_sconv_states(config)
+
+    def _init_gdp_states(self, config: EngineConfig, free_memory: int) -> None:
+        from loopsgl.kernel.triton.gdp_chunk_prefill import checkpoint_interval
+
+        model = self.model.model
+        shapes = model.gdp_state_shapes()
+        dtypes = {
+            GDPStateType.SSM: getattr(torch, config.mamba_ssm_dtype),
+            GDPStateType.CONV: self.dtype,
+        }
+        num_checkpoints = 0
+        if not getattr(config, "disable_radix_cache", True):
+            num_checkpoints = self._num_mamba_checkpoints(config)
+            if config.max_mamba_cache_size is None:
+                # A state takes as much memory as the KV of hundreds of tokens, so all slots get at
+                # most the share of SGLang's default --mamba-full-memory-ratio.
+                slot_bytes = model.num_gdp_visits * sum(
+                    math.prod(shape) * dtypes[stream].itemsize for stream, shape in shapes.items()
+                )
+                model_memory = free_memory - self._sync_get_memory()[0]
+                budget = config.memory_ratio * free_memory - model_memory
+                budget *= MAMBA_FULL_MEMORY_RATIO / (1 + MAMBA_FULL_MEMORY_RATIO)
+                fitting = int(budget // slot_bytes) - config.max_running_req - 1
+                num_checkpoints = max(1, min(num_checkpoints, fitting))
+        self.ctx.sconv_state_pool = self.sconv_state_pool = RecurrentStatePool(
+            num_layers=model.num_gdp_visits,
+            max_running_req=config.max_running_req,
+            shapes=shapes,
+            dtypes=dtypes,
+            device=self.device,
+            num_checkpoints=num_checkpoints,
+            checkpoint_grid=checkpoint_interval(model.num_householder),
+            min_checkpoint_tokens=shapes[GDPStateType.CONV][-1],
+        )
+        logger.info_rank0(
+            f"Gated delta product states: {mem_GB(self.sconv_state_pool.nbytes)}, "
+            f"{num_checkpoints} prefix-cache checkpoints"
+        )
+
     def _init_sconv_states(self, config: EngineConfig) -> None:
-        """Allocate the short-convolution states before computing the KV memory budget."""
-        self.sconv_state_pool: SconvStatePool | None = None
-        if not config.model_config.has_sconv_state:
-            return
         disable_radix_cache = getattr(config, "disable_radix_cache", True)
         if not disable_radix_cache and not self.is_hybrid_swa:
             _override(config, "disable_radix_cache", True)
@@ -219,7 +275,7 @@ class ModelRunner:
             dims=self.model.model.sconv_state_dims(),
             dtype=self.dtype,
             device=self.device,
-            num_checkpoints=0 if disable_radix_cache else self._num_sconv_checkpoints(config),
+            num_checkpoints=0 if disable_radix_cache else self._num_mamba_checkpoints(config),
         )
         logger.info_rank0(
             f"Short-convolution states: {mem_GB(self.sconv_state_pool.nbytes)}, "
@@ -227,7 +283,7 @@ class ModelRunner:
         )
 
     @staticmethod
-    def _num_sconv_checkpoints(config: EngineConfig) -> int:
+    def _num_mamba_checkpoints(config: EngineConfig) -> int:
         """Size the checkpoints for running requests and cached prefixes, as SGLang does."""
         if config.max_mamba_cache_size is not None:
             return config.max_mamba_cache_size
@@ -384,16 +440,9 @@ class ModelRunner:
         with profile_range("cb.compute.prefill" if batch.is_prefill else "cb.compute.decode"):
             if checkpoints is not None:
                 self.sconv_state_pool.copy_slots(checkpoints.restore_src, checkpoints.restore_dst)
-            if args.needs_logprobs_or_trace:
-                logits, scores = self._forward_with_logprobs(batch, args)
-                next_tokens_gpu = self._sample_with_trace(logits[: batch.size], args, batch)
-                scores = self.sampler.compute_logprobs(
-                    logits[: batch.size], next_tokens_gpu, args, scores
-                )
-            else:
-                logits = self._forward_logits(batch)
-                next_tokens_gpu = self._sample_logits(logits[: batch.size], args, batch)
-                scores = None
+            batch.logits_metadata = args.logits_metadata
+            logits_output = self.forward(batch)
+            next_tokens_gpu, scores = self._sample_with_logprobs(logits_output, args, batch)
             if checkpoints is not None:
                 self.sconv_state_pool.copy_slots(checkpoints.decode_src, checkpoints.decode_dst)
             next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
@@ -402,27 +451,8 @@ class ModelRunner:
             copy_done_event.record(self.stream)
             return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, host_scores)
 
-    def _forward_with_logprobs(
-        self, batch: ForwardBatch, args: BatchSamplingArgs
-    ) -> tuple[torch.Tensor, LogitsProcessorOutput | None]:
-        metadata = args.logits_metadata
-        if batch.is_prefill and metadata is not None and metadata.has_input_logprobs:
-            if self.prefill_graph_runner.bucket_for(batch) is not None:
-                output = self.prefill_graph_runner.replay(
-                    batch, self.attn_backend, logits_metadata=metadata
-                )
-            else:
-                with self.ctx.forward_batch(batch):
-                    self.attn_backend.prepare_metadata(batch)
-                    batch.record_metadata_ready()
-                    hidden = self.model.model.forward(batch.input_ids)
-                    output = LogitsProcessor().forward(hidden, self.model.lm_head, batch, metadata)
-            assert output.next_token_logits is not None
-            return output.next_token_logits, output
-        return self._forward_logits(batch), None
-
-    def _forward_logits(self, batch: ForwardBatch) -> torch.Tensor:
-        """Share prefill execution between ordinary and depth-adaptive serving."""
+    def forward(self, batch: ForwardBatch) -> LogitsProcessorOutput:
+        """Run the model on a prefill or decode batch, in a CUDA graph if one fits."""
         if self.prefill_graph_runner.bucket_for(batch) is not None:
             return self.prefill_graph_runner.replay(batch, self.attn_backend)
         with self.ctx.forward_batch(batch):
@@ -431,6 +461,18 @@ class ModelRunner:
             self.attn_backend.prepare_metadata(batch)
             batch.record_metadata_ready()
             return self.model.forward()
+
+    def _sample_with_logprobs(
+        self, logits_output: LogitsProcessorOutput, args: BatchSamplingArgs, batch: ForwardBatch
+    ) -> tuple[torch.Tensor, LogitsProcessorOutput | None]:
+        """Sample one token per request; score it and forced tokens if the batch asks for it."""
+        logits = logits_output.next_token_logits[: batch.size]
+        if not args.needs_logprobs_or_trace:
+            return self._sample_logits(logits, args, batch), None
+        next_tokens = self._sample_with_trace(logits, args, batch)
+        # Decode and unscored prompts have no input scores to extend.
+        scores = logits_output if logits_output.input_token_logprobs is not None else None
+        return next_tokens, self.sampler.compute_logprobs(logits, next_tokens, args, scores)
 
     def _sample_logits(
         self, logits: torch.Tensor, args: BatchSamplingArgs, batch: ForwardBatch
@@ -490,6 +532,14 @@ def _adjust_config(config: EngineConfig) -> None:
         override("page_size", page_size)
         logger.info_rank0(f"Auto-selected page size: {page_size}")
     _check_mxfp8_kv_cache(config)
+    if config.model_config.has_gdp_state and not getattr(config, "disable_radix_cache", True):
+        from loopsgl.kernel.triton.gdp_chunk_prefill import checkpoint_interval
+
+        # Prefixes end at pages, and prefills leave checkpoints of the states on this grid.
+        grid = checkpoint_interval(config.model_config.hf_config.linear_num_householder)
+        if config.page_size % grid:
+            override("page_size", math.lcm(config.page_size, grid))
+            logger.info_rank0(f"Page size for the prefix cache: {config.page_size}")
 
     if config.model_config.is_moe and config.moe_backend == "auto":
         override("moe_backend", "fused")

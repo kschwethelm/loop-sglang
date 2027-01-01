@@ -48,6 +48,7 @@ class _Requests:
                 num_qo_heads=HEADS,
                 num_kv_heads=KV_HEADS,
                 sliding_window_size=window,
+                has_relative_attention=False,
             ),
         )
         self._make_data(window)

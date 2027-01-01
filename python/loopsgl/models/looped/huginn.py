@@ -9,6 +9,7 @@ from loopsgl.configs import HuginnConfig
 from loopsgl.core import get_global_ctx
 from loopsgl.layers import AttentionLayer, RMSNorm, RMSNormFused, get_rope
 from loopsgl.layers.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
+from loopsgl.layers.logits_processor import LogitsProcessor
 from loopsgl.layers.quantization import QuantizationConfig
 from loopsgl.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from loopsgl.runtime_context import get_parallel
@@ -302,6 +303,7 @@ class HuginnForCausalLM(BaseLoopedForCausalLM):
         self.quant_config = quant_config
         self.model = HuginnModel(config, quant_config, prefix=add_prefix("model", prefix))
         self.lm_head = build_lm_head(config, self.model.embed_tokens, quant_config, prefix)
+        self.logits_processor = LogitsProcessor(config)
 
     def map_weight_name(self, name: str) -> str | None:
         """Skip the prelude and coda layers that a layout override removes.

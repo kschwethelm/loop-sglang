@@ -1,7 +1,7 @@
 # Adapted from SGLang v1.0.1: python/sglang/srt/entrypoints/openai/serving_inkling.py.
 # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
 # Removed features: the inkling spec and tool-call parser, the Responses API,
-# continue_final_message, required and named tool_choice, logprobs and the
+# continue_final_message, required and named tool_choice and the
 # SGLANG_INKLING_DEFAULT_REASONING_EFFORT variable (--default-chat-template-kwargs sets the
 # default effort).
 """Inkling serving glue: prompt rendering and token-level output parsing for the
@@ -112,6 +112,7 @@ class InklingChatEncodingAdapter:
         parser_dict: dict[int, InklingOutputParser],
         has_tool_calls: dict[int, bool],
         finish_reason_type: str | None,
+        choice_logprobs: dict[str, Any] | None,
         usage: dict[str, Any] | None,
     ) -> list[str]:
         if index not in parser_dict:
@@ -138,6 +139,7 @@ class InklingChatEncodingAdapter:
             model=request.model,
             index=index,
             usage=usage,
+            logprobs=choice_logprobs,
             reasoning=delta.reasoning,
             content=delta.content,
             tool_calls=[self._tool_call(call, history_tool_calls_cnt) for call in delta.tool_calls],

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from loopsgl.core import ForwardBatch, get_global_ctx
 from loopsgl.kvcache.last_exited import LastExitedKVCache
@@ -22,6 +24,8 @@ logger = init_logger(__name__)
 
 # FA4 compiles a kernel per multiple of 8 query rows below this tile size if it adds a relative
 # position bias. A longer maximum length selects the kernel of long prompts for short ones too.
+# Full prefill graphs compile the kernels of their lengths at capture, so they use the exact length:
+# the longer one launches the bias kernel over 128 rows for each request row of the graph.
 FA4_REL_BIAS_MIN_SEQLEN_Q = 128
 
 
@@ -48,6 +52,8 @@ class FAMetadata(BaseAttnMetadata):
     swa_out_loc: torch.Tensor | None = None
     # FA4's launch state for a relative position bias, shared by the layers of one step.
     rel_bias_prep_cache: dict = field(default_factory=dict)
+    # Full prefill graphs run over padding rows behind the last query, which attention leaves unset.
+    has_padding_rows: bool = False
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q[1 : 1 + bs] - 1
@@ -83,8 +89,12 @@ class FlashAttentionBackend(BaseAttnBackend):
         self.swa_eager_out: torch.Tensor | None = None
         self.swa_capture_table: torch.Tensor | None = None
         self.swa_capture_out: torch.Tensor | None = None
+        self.full_prefill: BaseCaptureData | None = None
+        self.full_prefill_swa_table: torch.Tensor | None = None
+        self.full_prefill_swa_out: torch.Tensor | None = None
         self.kv_cache_is_mxfp8 = self.kvcache.dtype == torch.float8_e4m3fn
         self.scale = config.head_dim**-0.5
+        self.has_relative_attention = config.has_relative_attention
         self.version = 4 if is_sm100_supported() else 3
         logger.info_rank0(f"Using FlashAttention backend: FA{self.version}")
 
@@ -168,6 +178,9 @@ class FlashAttentionBackend(BaseAttnBackend):
                 metadata.cu_seqlens_q,
                 sliding_window_size,
             )
+        max_seqlen_q = metadata.max_seqlen_q
+        if not metadata.has_padding_rows:
+            max_seqlen_q = max(max_seqlen_q, FA4_REL_BIAS_MIN_SEQLEN_Q)
         output, lse, *_ = flash_attn_with_kvcache(
             q=q.contiguous(),
             k_cache=k_cache,
@@ -176,7 +189,7 @@ class FlashAttentionBackend(BaseAttnBackend):
             cache_seqlens=metadata.cache_seqlens,
             cu_seqlens_q=metadata.cu_seqlens_q,
             cu_seqlens_k_new=metadata.cu_seqlens_k,
-            max_seqlen_q=max(metadata.max_seqlen_q, FA4_REL_BIAS_MIN_SEQLEN_Q),
+            max_seqlen_q=max_seqlen_q,
             softmax_scale=self.scale,
             window_size=(sliding_window_size, 0) if sliding_window_size >= 0 else (-1, -1),
             num_splits=1,
@@ -187,7 +200,12 @@ class FlashAttentionBackend(BaseAttnBackend):
             rel_bias=rel_bias,
             rel_bias_prep_cache=metadata.rel_bias_prep_cache,
         )
-        return output, lse.T
+        lse = lse.T
+        if metadata.has_padding_rows:
+            from loopsgl.kernel.triton.zero_padding_rows import zero_padding_rows
+
+            zero_padding_rows(output, lse, metadata.cu_seqlens_q)
+        return output, lse
 
     def _store_kv(
         self, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: ForwardBatch
@@ -224,14 +242,12 @@ class FlashAttentionBackend(BaseAttnBackend):
             depths,
         )
 
-    def _attach_swa_buffers(self, batch: ForwardBatch, *, capture: bool) -> None:
-        """Translate the full page table and write locations into the SWA pool once per forward."""
+    def _get_swa_buffers(
+        self, batch: ForwardBatch, *, capture: bool
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
+        """Return the buffers of this batch for page ids and write locations in the SWA pool."""
         if not self.use_sliding_window_kv_pool:
-            return
-        metadata = batch.attn_metadata
-        assert isinstance(metadata, FAMetadata)
-        bs, num_pages = metadata.page_table.shape
-        out_size = batch.out_loc.numel()
+            return None, None
         if capture:
             table, out = self.swa_capture_table, self.swa_capture_out
         else:
@@ -240,32 +256,38 @@ class FlashAttentionBackend(BaseAttnBackend):
             if table is None or table.shape != self.eager.page_table.shape:
                 table = torch.zeros_like(self.eager.page_table)
                 self.swa_eager_table = table
-            if out is None or out.numel() < out_size:
+            if out is None or out.numel() < batch.out_loc.numel():
                 out = torch.zeros(
-                    1 << (out_size - 1).bit_length(), dtype=torch.int32, device=self.kvcache.device
+                    1 << (batch.out_loc.numel() - 1).bit_length(),
+                    dtype=torch.int32,
+                    device=self.kvcache.device,
                 )
                 self.swa_eager_out = out
         assert table is not None and out is not None
-        metadata.swa_page_table = table[:bs, :num_pages]
-        metadata.swa_out_loc = out[:out_size]
-        if batch.is_decode and capture and self.capture is not None:
-            # Graph replay reads only the pages below the longest live sequence.
-            num_pages = (max(batch.seq_lens_cpu) + self.page_size - 1) // self.page_size
-        full_table = metadata.page_table[:, :num_pages]
+        return table[: batch.padded_size], out[: batch.out_loc.numel()]
+
+    def _prepare_paged_metadata(
+        self, batch: ForwardBatch, buffer: BaseCaptureData, *, capture: bool
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
+        """Fill the metadata, and translate the locations into the SWA pool in the same launch."""
+        swa_page_table, swa_out_loc = self._get_swa_buffers(batch, capture=capture)
+        if swa_page_table is None or swa_out_loc is None:
+            prepare_paged_metadata(batch, buffer, self.page_size)
+            return None, None
         assert isinstance(self.kvcache, SWAKVPool)
-        if self.page_size == 1:
-            swa_table = self.kvcache.translate_loc_from_full_to_swa(full_table)
-        else:
-            # page_table holds page ids; translate their first token slots.
-            swa_table = (
-                self.kvcache.translate_loc_from_full_to_swa(full_table * self.page_size)
-                // self.page_size
-            )
-        metadata.swa_page_table[:, :num_pages].copy_(swa_table)
-        metadata.swa_out_loc.copy_(self.kvcache.translate_loc_from_full_to_swa(batch.out_loc))
+        prepare_paged_metadata(
+            batch,
+            buffer,
+            self.page_size,
+            swa_page_table=swa_page_table,
+            swa_out_loc=swa_out_loc,
+            full_to_swa_index_mapping=self.kvcache.full_to_swa_index_mapping,
+        )
+        if not batch.is_decode:
+            swa_out_loc.copy_(self.kvcache.translate_loc_from_full_to_swa(batch.out_loc))
+        return swa_page_table, swa_out_loc
 
     def _attach_kv_buffers(self, batch: ForwardBatch, *, capture: bool) -> None:
-        self._attach_swa_buffers(batch, capture=capture)
         if self.last_exited_kv_pool is None:
             return
         metadata = batch.attn_metadata
@@ -316,7 +338,7 @@ class FlashAttentionBackend(BaseAttnBackend):
 
     def prepare_metadata(self, batch: ForwardBatch) -> None:
         self.eager = get_metadata_buffer(batch, self.eager, self.page_size)
-        prepare_paged_metadata(batch, self.eager, self.page_size)
+        swa_table, swa_out_loc = self._prepare_paged_metadata(batch, self.eager, capture=False)
         bs = batch.padded_size
         num_pages = (max(batch.seq_lens_cpu) + self.page_size - 1) // self.page_size
         batch.attn_metadata = FAMetadata(
@@ -326,6 +348,8 @@ class FlashAttentionBackend(BaseAttnBackend):
             max_seqlen_k=max(batch.seq_lens_cpu),
             max_seqlen_q=max(batch.extend_lens_cpu),
             page_table=self.eager.page_table[:bs, :num_pages],
+            swa_page_table=None if swa_table is None else swa_table[:, :num_pages],
+            swa_out_loc=swa_out_loc,
         )
 
         self._attach_kv_buffers(batch, capture=False)
@@ -375,13 +399,14 @@ class FlashAttentionBackend(BaseAttnBackend):
             max_seqlen_q=1,  # decode only
             page_table=capture.page_table[:bs, :],
         )
+        metadata.swa_page_table, metadata.swa_out_loc = self._get_swa_buffers(batch, capture=True)
         batch.attn_metadata = metadata
         self._attach_kv_buffers(batch, capture=True)
 
     def prepare_for_replay(self, batch: ForwardBatch) -> None:
         bs = batch.padded_size
         assert self.capture is not None and bs in self.capture_bs
-        prepare_paged_metadata(batch, self.capture, self.page_size)
+        swa_table, swa_out_loc = self._prepare_paged_metadata(batch, self.capture, capture=True)
         batch.attn_metadata = FAMetadata(
             cu_seqlens_k=self.capture.cu_seqlens_k[: bs + 1],
             cu_seqlens_q=self.capture.cu_seqlens_q[: bs + 1],
@@ -389,9 +414,67 @@ class FlashAttentionBackend(BaseAttnBackend):
             max_seqlen_k=self.capture.page_table.size(1) * self.page_size,
             max_seqlen_q=1,
             page_table=self.capture.page_table[:bs],
+            swa_page_table=swa_table,
+            swa_out_loc=swa_out_loc,
         )
 
         self._attach_kv_buffers(batch, capture=True)
+
+    def init_full_prefill_graph(self, max_req: int, max_tokens: int, max_seq_len: int) -> None:
+        assert self.full_prefill is None, "The full prefill graphs are already initialized."
+        # Only the relative-attention path clears the padding rows. It runs FA4 on every GPU.
+        if not self.has_relative_attention or self.last_exited_kv_pool is not None:
+            raise ValueError("Full prefill graphs require relative attention and no last-exited KV")
+        device = self.kvcache.device
+        num_pages = (max_seq_len + self.page_size - 1) // self.page_size
+        self.full_prefill = BaseCaptureData.create(max_req, num_pages, device)
+        if self.use_sliding_window_kv_pool:
+            self.full_prefill_swa_table = torch.zeros_like(self.full_prefill.page_table)
+            self.full_prefill_swa_out = torch.zeros(max_tokens, dtype=torch.int32, device=device)
+
+    def prepare_full_prefill_metadata(self, batch: ForwardBatch, num_tokens: int) -> None:
+        """Fill static buffers with the batch, and zero-length requests in the remaining rows.
+
+        As in SGLang, the graph holds the row count as the upper bound of the query length, and the
+        kernels read the real lengths from the buffers.
+        """
+        buffer = self.full_prefill
+        assert buffer is not None and batch.out_loc.numel() == num_tokens
+        max_req = buffer.seq_lens.numel()
+        padding = max_req - batch.size
+        assert padding >= 0
+        padded = copy(batch)
+        padded.req_pool_indices = F.pad(batch.req_pool_indices, (0, padding))
+        padded.seq_lens = F.pad(batch.seq_lens, (0, padding))
+        padded.extend_lens = F.pad(batch.extend_lens, (0, padding))
+        padded.seq_lens_cpu = batch.seq_lens_cpu + (0,) * padding
+        padded.extend_lens_cpu = batch.extend_lens_cpu + (0,) * padding
+        swa_table = swa_out = None
+        if self.use_sliding_window_kv_pool:
+            assert isinstance(self.kvcache, SWAKVPool)
+            assert self.full_prefill_swa_table is not None and self.full_prefill_swa_out is not None
+            swa_table, swa_out = self.full_prefill_swa_table, self.full_prefill_swa_out[:num_tokens]
+            prepare_paged_metadata(
+                padded,
+                buffer,
+                self.page_size,
+                swa_page_table=swa_table,
+                full_to_swa_index_mapping=self.kvcache.full_to_swa_index_mapping,
+            )
+            swa_out.copy_(self.kvcache.translate_loc_from_full_to_swa(batch.out_loc))
+        else:
+            prepare_paged_metadata(padded, buffer, self.page_size)
+        batch.attn_metadata = FAMetadata(
+            cu_seqlens_k=buffer.cu_seqlens_k,
+            cu_seqlens_q=buffer.cu_seqlens_q,
+            cache_seqlens=buffer.seq_lens,
+            max_seqlen_k=buffer.page_table.shape[1] * self.page_size,
+            max_seqlen_q=num_tokens,
+            page_table=buffer.page_table,
+            swa_page_table=swa_table,
+            swa_out_loc=swa_out,
+            has_padding_rows=True,
+        )
 
 
 def _fa_sgl_impl(
