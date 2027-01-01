@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loopsgl"
-version = "0.2.0.dev2"
+version = "0.2.0.dev3"
 description = "Serving looped language models with a runtime that originated in Mini-SGLang and increasingly follows SGLang."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -42,6 +42,7 @@ dependencies = [
     "cuda-toolkit[curand,nvcc]>=13.4.1.0",
     "sgl-fa3==0.1.0.post1 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
     "tml-renderers==0.4.2 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'",
+    "psutil>=7.2.2",
 ]
 
 [project.scripts]

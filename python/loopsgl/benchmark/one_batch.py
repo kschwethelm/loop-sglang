@@ -33,7 +33,8 @@ import torch
 
 from loopsgl.core import Req, SamplingParams
 from loopsgl.env import ENV
-from loopsgl.kernel.batch import prepare_batch_inputs
+from loopsgl.kernel.batch import load_token_ids, prepare_batch_inputs, store_token_ids
+from loopsgl.layers.logits_processor import LogitsProcessorOutput
 from loopsgl.managers.schedule_batch import ScheduleBatch
 from loopsgl.managers.scheduler_components.cache import CacheManager
 from loopsgl.managers.scheduler_components.prefill import PrefillAdder
@@ -202,7 +203,7 @@ class TorchModelRunner:
         forward_batch = batch.get_forward_batch()
         self.model_runner.graph_runner.pad_batch(forward_batch)
         input_mapping = prepare_batch_inputs(forward_batch, self.model_runner.page_table)
-        forward_batch.input_ids = self.table_manager.token_pool[input_mapping]
+        forward_batch.input_ids = load_token_ids(self.table_manager.token_pool, *input_mapping)
         is_middle_chunks = [
             batch.is_prefill and req.device_len < req.input_len for req in batch.reqs
         ]
@@ -223,7 +224,7 @@ class TorchModelRunner:
 
         graph_runner = self.model_runner.graph_runner
         if self.model_runner.prefill_graph_runner.bucket_for(forward_batch) is not None:
-            logits = self.model_runner.prefill_graph_runner.replay(
+            output = self.model_runner.prefill_graph_runner.replay(
                 forward_batch,
                 self.model_runner.attn_backend,
                 timing_events=(self.start_event, self.end_event),
@@ -236,20 +237,24 @@ class TorchModelRunner:
                     self.model_runner.attn_backend.prepare_for_replay(forward_batch)
                     forward_batch.record_metadata_ready()
                     self.start_event.record(self.model_runner.stream)
-                    graph_runner.graph_map[forward_batch.padded_size].replay()
+                    graph_runner.graph_map[graph_runner.graph_key(forward_batch)].replay()
                     self.end_event.record(self.model_runner.stream)
-                    logits = graph_runner.buffer.logits[: batch.size]
+                    output = LogitsProcessorOutput(
+                        next_token_logits=graph_runner.buffer.logits[: batch.size]
+                    )
                 else:
                     self.model_runner.attn_backend.prepare_metadata(forward_batch)
                     forward_batch.record_metadata_ready()
                     self.start_event.record(self.model_runner.stream)
-                    logits = self.model_runner.model.forward()
+                    output = self.model_runner.model.forward()
                     self.end_event.record(self.model_runner.stream)
 
         next_token_ids = self.model_runner.sampler.sample(
-            logits[: batch.size], batch.sampling_info
+            output.next_token_logits[: batch.size], batch.sampling_info
         ).to(torch.int32)
-        self.table_manager.token_pool[batch.req_pool_indices, write_positions] = next_token_ids
+        store_token_ids(
+            self.table_manager.token_pool, batch.req_pool_indices, write_positions, next_token_ids
+        )
         for req, middle in zip(batch.reqs, is_middle_chunks):
             req.complete_one(is_middle_chunk=middle)
             if middle:

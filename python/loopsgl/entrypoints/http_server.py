@@ -46,7 +46,10 @@ from loopsgl.managers.io_struct import (
     GenerateReqInput,
     GetInternalStateReq,
 )
-from loopsgl.managers.tokenizer_manager import TokenizerManager
+from loopsgl.managers.tokenizer_manager import (
+    TokenizerManager,
+    extend_logprobs,
+)
 from loopsgl.server_args import ServerArgs
 from loopsgl.utils import init_logger
 
@@ -73,6 +76,10 @@ class GenerateRequest(BaseModel):
     sampling_params: dict[str, Any] = Field(default_factory=dict)
     stream: StrictBool = False
     require_reasoning: StrictBool = False
+    return_logprob: StrictBool = False
+    logprob_start_len: StrictInt = -1
+    top_logprobs_num: StrictInt = 0
+    return_text_in_logprobs: StrictBool = False
 
     @model_validator(mode="after")
     def validate_input(self) -> GenerateRequest:
@@ -84,19 +91,23 @@ class GenerateRequest(BaseModel):
 
 
 async def stream_generate(
-    state: TokenizerManager, uid: int, request: Request
+    state: TokenizerManager, uid: int, request: Request, return_text_in_logprobs: bool = False
 ) -> AsyncIterator[bytes]:
     req_state = state.rid_to_state[uid]
     text = ""
+    logprobs: dict[str, list] = {}
     responses = state._wait_one_response(uid, request=request)
     try:
         async for ack in responses:
             text += ack.incremental_output
             if ack.finished and ack.text is not None:
                 text = ack.text
+            if req_state.return_logprob:
+                tokenizer = state.tokenizer if return_text_in_logprobs else None
+                extend_logprobs(logprobs, ack, req_state.top_logprobs_num, tokenizer)
             result = {
                 "text": text,
-                "meta_info": req_state.build_meta_info(str(uid), ack),
+                "meta_info": req_state.build_meta_info(str(uid), ack) | logprobs,
             }
             yield ("data: " + json.dumps(result, ensure_ascii=False) + "\n\n").encode()
         yield b"data: [DONE]\n\n"
@@ -256,23 +267,35 @@ async def generate(req: GenerateRequest, request: Request) -> JSONResponse | Str
             input_ids=req.input_ids,
             sampling_params=params,
             require_reasoning=req.require_reasoning,
+            return_logprob=req.return_logprob,
+            logprob_start_len=req.logprob_start_len,
+            top_logprobs_num=req.top_logprobs_num,
         )
     )
     if req.stream:
         return StreamingResponse(
-            stream_with_cancellation(state, stream_generate(state, uid, request), request, uid),
+            stream_with_cancellation(
+                state,
+                stream_generate(state, uid, request, req.return_text_in_logprobs),
+                request,
+                uid,
+            ),
             media_type="text/event-stream",
         )
 
     req_state = state.rid_to_state[uid]
+    logprobs: dict[str, list] = {}
+    tokenizer = state.tokenizer if req.return_text_in_logprobs else None
     responses = state._wait_one_response(uid, request=request)
     try:
         async for ack in responses:
+            if req.return_logprob:
+                extend_logprobs(logprobs, ack, req.top_logprobs_num, tokenizer)
             if ack.finished:
                 return JSONResponse(
                     {
                         "text": ack.text or "",
-                        "meta_info": req_state.build_meta_info(str(uid), ack),
+                        "meta_info": req_state.build_meta_info(str(uid), ack) | logprobs,
                     }
                 )
     finally:

@@ -3,7 +3,7 @@
 # Global context: generation outputs are StrOutput replies, adapted to SGLang's incremental
 # output dicts by OpenAIServingBase._generate_request, and replies carry the loop steps of their
 # text when the request asks for them.
-# Removed features: n > 1, logprobs, presence and frequency penalties, logit_bias,
+# Removed features: n > 1, presence and frequency penalties, logit_bias,
 # response_format, min_p, repetition_penalty, min_tokens, grammar constraints, stop token IDs and
 # regexes, hidden states, routed experts, token IDs, meta info, sglext, cached-token and
 # speculative-decoding details, sampling masks, LoRA adapters, sessions, custom logit
@@ -39,7 +39,9 @@ from loopsgl.entrypoints.openai.protocol import (
     ChatCompletionResponseChoice,
     ChatCompletionResponseStreamChoice,
     ChatCompletionStreamResponse,
+    ChatCompletionTokenLogprob,
     ChatMessage,
+    ChoiceLogprobs,
     DeltaMessage,
     ErrorResponse,
     FunctionResponse,
@@ -50,11 +52,16 @@ from loopsgl.entrypoints.openai.protocol import (
     ToolCall,
     ToolCallProcessingResult,
     ToolChoice,
+    TopLogprob,
 )
 from loopsgl.entrypoints.openai.serving_base import OpenAIServingBase
 from loopsgl.entrypoints.openai.sse_utils import build_sse_content
 from loopsgl.entrypoints.openai.usage_processor import UsageProcessor
-from loopsgl.entrypoints.openai.utils import should_include_usage
+from loopsgl.entrypoints.openai.utils import (
+    is_byte_level_tokenizer,
+    should_include_usage,
+    token_id_to_bytes,
+)
 from loopsgl.function_call.core_types import ToolCallItem, ToolCallParseError
 from loopsgl.function_call.function_call_parser import FunctionCallParser
 from loopsgl.function_call.utils import (
@@ -399,7 +406,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 "Strict tools need constrained decoding, which is not supported; "
                 "leave function.strict unset."
             )
-        unsupported_error = self._validate_unsupported_options(request)
+        unsupported_error = self._validate_unsupported_options(request) or self._top_logprobs_error(
+            "top_logprobs", request.top_logprobs
+        )
         if unsupported_error:
             return unsupported_error
 
@@ -462,7 +471,6 @@ class OpenAIServingChat(OpenAIServingBase):
         response_format = request.response_format
         options = (
             ("n > 1", request.n != 1),
-            ("logprobs", request.logprobs),
             ("presence_penalty", request.presence_penalty != 0.0),
             ("frequency_penalty", request.frequency_penalty != 0.0),
             ("response_format", response_format is not None and response_format.type != "text"),
@@ -505,6 +513,8 @@ class OpenAIServingChat(OpenAIServingBase):
             uid=self.tokenizer_manager.new_request(),
             input_ids=processed_messages.prompt_ids,
             sampling_params=sampling_params,
+            return_logprob=request.logprobs,
+            top_logprobs_num=(request.top_logprobs or 0) if request.logprobs else 0,
             require_reasoning=self._get_reasoning_from_request(request),
         )
         return adapted_request, request
@@ -790,6 +800,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                     stream_started = True
 
+                choice_logprobs = None
+                if request.logprobs and content["meta_info"]["output_token_logprobs"]:
+                    choice_logprobs = self._process_response_logprobs(content).model_dump()
+
                 # Generate streaming content (override in subclass for custom behavior)
                 async for chunk in self._generate_stream_content(
                     content=content,
@@ -801,6 +815,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     parser_dict=parser_dict,
                     has_tool_calls=has_tool_calls,
                     finish_reason_type=finish_reason_type,
+                    choice_logprobs=choice_logprobs,
                     continuous_usage_stats=continuous_usage_stats,
                     prompt_tokens=prompt_tokens,
                     reasoning_tokens=reasoning_tokens,
@@ -868,6 +883,7 @@ class OpenAIServingChat(OpenAIServingBase):
         parser_dict: dict,
         has_tool_calls: dict[int, bool],
         finish_reason_type: str | None,
+        choice_logprobs: dict[str, Any] | None,
         continuous_usage_stats: bool,
         prompt_tokens: dict[int, int],
         reasoning_tokens: dict[int, int],
@@ -896,6 +912,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 parser_dict=parser_dict,
                 has_tool_calls=has_tool_calls,
                 finish_reason_type=finish_reason_type,
+                choice_logprobs=choice_logprobs,
                 usage=usage,
             ):
                 yield chunk
@@ -931,8 +948,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     model=request.model,
                     index=index,
                     reasoning_content=reasoning_text,
+                    logprobs=choice_logprobs,
                     usage=usage,
                 )
+                # The first chunk of a reply carries its logprobs.
+                choice_logprobs = None
 
         # Handle tool calls
         if tool_call_parsing_active is None:
@@ -981,8 +1001,31 @@ class OpenAIServingChat(OpenAIServingBase):
                     model=request.model,
                     index=index,
                     content=delta,
+                    logprobs=choice_logprobs,
                     usage=usage,
                 )
+                choice_logprobs = None
+
+        # Global context: a reply holds one token, which may complete no text, so its logprobs
+        # get a chunk of their own, also without a parser.
+        if choice_logprobs is not None:
+            usage = None
+            if continuous_usage_stats:
+                usage = UsageProcessor.calculate_token_usage(
+                    prompt_tokens=prompt_tokens.get(index, 0),
+                    reasoning_tokens=reasoning_tokens.get(index, 0),
+                    completion_tokens=completion_tokens.get(index, 0),
+                    cached_tokens=self._continuous_usage_cached_details(content),
+                ).model_dump()
+
+            yield build_sse_content(
+                chunk_id=content["meta_info"]["id"],
+                created=created,
+                model=request.model,
+                index=index,
+                logprobs=choice_logprobs,
+                usage=usage,
+            )
 
     async def _handle_non_streaming_request(
         self,
@@ -1003,12 +1046,8 @@ class OpenAIServingChat(OpenAIServingBase):
         # Global context: collect the incremental replies into SGLang's final output dict.
         try:
             ret = None
-            text = ""
-            output_ids = []
             async for content in self._generate_request(adapted_request, raw_request):
-                text += content["text"]
-                output_ids += content["output_ids"]
-                ret = {**content, "text": text, "output_ids": output_ids}
+                ret = self._join_reply(ret, content)
         except ValueError as e:
             return self.create_error_response(str(e))
         if ret is None or ret["meta_info"]["finish_reason"] is None:
@@ -1102,6 +1141,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     tool_calls=tool_calls,
                     reasoning_content=reasoning_text if reasoning_text else None,
                 ),
+                logprobs=(
+                    self._process_response_logprobs(ret_item).model_dump()
+                    if request.logprobs
+                    else None
+                ),
                 finish_reason=finish_reason["type"] if finish_reason else None,
                 matched_stop=(
                     finish_reason["matched"]
@@ -1125,6 +1169,80 @@ class OpenAIServingChat(OpenAIServingBase):
             choices=choices,
             usage=usage,
         )
+
+    def _process_response_logprobs(self, ret_item: dict[str, Any]) -> ChoiceLogprobs:
+        """Process the logprobs of a response, or of a streamed reply"""
+        output_token_logprobs = ret_item["meta_info"]["output_token_logprobs"]
+        output_top_logprobs = ret_item["meta_info"].get("output_top_logprobs", None)
+        token_logprobs = self._build_token_logprobs_from_raw(
+            output_token_logprobs, output_top_logprobs
+        )
+        return ChoiceLogprobs(content=token_logprobs)
+
+    def _build_token_logprobs_from_raw(
+        self,
+        output_token_logprobs: list[Any],
+        output_top_logprobs: list[Any] | None,
+    ) -> list[ChatCompletionTokenLogprob]:
+        """Build OpenAI ChatCompletionTokenLogprob from the engine's raw
+        ``(logprob, token_id, token_text)`` triples.
+
+        The engine always keeps the real token id in the triple; the token text
+        is a *detokenized display* string that loses fragmentary byte-level
+        tokens (e.g. the four single-byte BPE pieces of U+20BB7 decode to
+        U+FFFD).  Recovering the OpenAI ``bytes`` field from the display text
+        therefore corrupts fragments; we recover the true bytes from the token
+        id through the GPT-2 byte decoder instead.
+
+        Only byte-level BPE tokenizers (GPT-2 family) use the byte decoder;
+        SentencePiece tokenizers (Mistral, Gemma) fall back to the display
+        text, so multi-byte characters like é are NOT corrupted to [233].
+        """
+        tokenizer = self.tokenizer_manager.tokenizer
+        is_byte_level = is_byte_level_tokenizer(tokenizer)
+        token_logprobs: list[ChatCompletionTokenLogprob] = []
+
+        for token_idx, item in enumerate(output_token_logprobs):
+            # item = (logprob, token_id, token_text)
+            logprob, token_id, token_text = item
+            if is_byte_level:
+                token_bytes = token_id_to_bytes(tokenizer, token_id)
+            else:
+                token_bytes = None
+            if token_bytes is None:
+                token_bytes = list((token_text or "").encode("utf-8"))
+
+            top_logprobs: list[TopLogprob] = []
+            if output_top_logprobs:
+                # Both callers pass rows aligned with output_token_logprobs.
+                if token_idx < len(output_top_logprobs):
+                    top_row = output_top_logprobs[token_idx]
+                    if top_row is not None:
+                        for top_logprob, top_id, top_text in top_row:
+                            if is_byte_level:
+                                top_bytes = token_id_to_bytes(tokenizer, top_id)
+                            else:
+                                top_bytes = None
+                            if top_bytes is None:
+                                top_bytes = list((top_text or "").encode("utf-8"))
+                            top_logprobs.append(
+                                TopLogprob(
+                                    token=top_text or "",
+                                    bytes=top_bytes,
+                                    logprob=top_logprob,
+                                )
+                            )
+
+            token_logprobs.append(
+                ChatCompletionTokenLogprob(
+                    token=token_text or "",
+                    bytes=token_bytes,
+                    logprob=logprob,
+                    top_logprobs=top_logprobs,
+                )
+            )
+
+        return token_logprobs
 
     def _get_parsed_response_fields(
         self,

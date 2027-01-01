@@ -12,10 +12,12 @@ from loopsgl.utils.token_sequence_matcher import TokenSequenceMatcher
 
 if TYPE_CHECKING:
     from loopsgl.attention import BaseAttnBackend, BaseAttnMetadata
+    from loopsgl.attention.gdp_backend import GDPMetadata
     from loopsgl.attention.inkling_sconv_backend import InklingShortConvMetadata
     from loopsgl.kvcache import BaseCacheHandle, BaseKVCachePool
     from loopsgl.kvcache.base import RetractionBackup
-    from loopsgl.kvcache.sconv_pool import SconvCheckpoints, SconvStatePool
+    from loopsgl.kvcache.sconv_pool import RecurrentStatePool, SconvCheckpoints
+    from loopsgl.layers.logits_processor import LogitsMetadata
     from loopsgl.moe import BaseMoeBackend
     from loopsgl.stopping import StopChecker
 
@@ -56,6 +58,8 @@ class SamplingParams:
     no_stop_trim: bool = False
     skip_special_tokens: bool = False
     sampling_seed: int | None = None
+    # Loops of this request, for models that take a loop count per request; None runs the server's.
+    num_loops: int | None = None
     replay_exit_depths: List[int] | None = None  # predetermined exit depths for reproducibility
     return_loop_steps: bool = False
     trace_decode_token_ids: List[int] | None = None
@@ -214,6 +218,8 @@ class Req:
     request_stats_retraction_count: int | None = field(default=None, init=False)
     # Prompt tokens served from the prefix cache at the first admission.
     cached_tokens: int = field(default=0, init=False)
+    # Subset of cached_tokens loaded back from host memory under --enable-hierarchical-cache.
+    host_cached_tokens: int = field(default=0, init=False)
     # Output tokens up to and including the end of the reasoning.
     reasoning_tokens: int = field(default=0, init=False)
     # Whether the reasoning phase has finished (only meaningful with require_reasoning).
@@ -232,6 +238,14 @@ class Req:
     @property
     def origin_input_len(self) -> int:
         return len(self.origin_input_ids)
+
+    @property
+    def extra_key(self) -> int | None:
+        """Requests with different keys never share a cached prefix, as in SGLang.
+
+        The recurrent states and KV of a model with a loop count per request depend on it.
+        """
+        return self.sampling_params.num_loops
 
     @property
     def input_len(self) -> int:
@@ -357,14 +371,23 @@ class ForwardBatch:
     extend_lens: torch.Tensor
     seq_lens_cpu: Tuple[int, ...]
     extend_lens_cpu: Tuple[int, ...]
+    # The loop count of each request, for models that take one per request.
+    loop_counts: torch.Tensor | None = None
+    loop_counts_cpu: Tuple[int, ...] | None = None
     input_ids: torch.Tensor = field(init=False)
     positions: torch.Tensor = field(init=False)
     out_loc: torch.Tensor = field(init=False)
     attn_metadata: BaseAttnMetadata = field(init=False)
     sconv_metadata: InklingShortConvMetadata = field(init=False)
+    gdp_metadata: GDPMetadata = field(init=False)
     # Copies between requests and checkpoints of the prefix cache, for models with short
     # convolutions.
     sconv_checkpoints: SconvCheckpoints | None = field(default=None, init=False)
+    logits_metadata: LogitsMetadata | None = field(default=None, init=False)
+    # The buffer that decode graphs write their FP32 logits to
+    next_token_logits_buffer: torch.Tensor | None = field(default=None, init=False)
+    # Return logits in the LM head's dtype, for consumers that only take their argmax
+    logits_in_lm_head_dtype: bool = field(default=False, init=False)
     metadata_ready: torch.cuda.Event | None = field(default=None, init=False)
     prefill_num_tokens: int | None = field(
         default=None, init=False
@@ -387,6 +410,11 @@ class ForwardBatch:
     def padded_size(self) -> int:
         return len(self.seq_lens_cpu)
 
+    @property
+    def num_loops(self) -> int | None:
+        """The largest loop count of the requests, which the whole batch runs."""
+        return None if self.loop_counts_cpu is None else max(self.loop_counts_cpu)
+
 
 @dataclass
 class Context:
@@ -396,8 +424,8 @@ class Context:
     attn_backend: BaseAttnBackend = field(init=False)
     moe_backend: BaseMoeBackend = field(init=False)
     kv_cache: BaseKVCachePool = field(init=False)
-    # Only for models with short convolutions.
-    sconv_state_pool: SconvStatePool = field(init=False)
+    # Only for models with short convolutions or gated delta products.
+    sconv_state_pool: RecurrentStatePool = field(init=False)
     _batch: ForwardBatch | None = field(default=None, init=False)
 
     @property

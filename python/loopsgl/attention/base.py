@@ -70,6 +70,20 @@ class BaseAttnBackend(ABC):
     @abstractmethod
     def prepare_for_replay(self, batch: ForwardBatch) -> None: ...
 
+    def init_forward_metadata_in_graph(self, batch: ForwardBatch) -> None:
+        """Prepare metadata within a decode graph, from the graph's static inputs."""
+
+    def init_full_prefill_graph(self, max_req: int, max_tokens: int, max_seq_len: int) -> None:
+        """Allocate the static metadata of prefill graphs that capture attention."""
+        raise ValueError("This attention backend does not support full prefill graphs")
+
+    def prepare_full_prefill_metadata(self, batch: ForwardBatch, num_tokens: int) -> None:
+        """Refill the metadata of a full prefill graph over num_tokens rows, for capture or replay.
+
+        batch.out_loc holds a location for each row, with padding rows at the padding slot 0.
+        """
+        raise ValueError("This attention backend does not support full prefill graphs")
+
 
 class HybridBackend(BaseAttnBackend):
     def __init__(
@@ -109,3 +123,12 @@ class HybridBackend(BaseAttnBackend):
 
     def prepare_for_replay(self, batch: ForwardBatch) -> None:
         self.decode_backend.prepare_for_replay(batch)
+
+    def init_forward_metadata_in_graph(self, batch: ForwardBatch) -> None:
+        self.decode_backend.init_forward_metadata_in_graph(batch)
+
+    def init_full_prefill_graph(self, max_req: int, max_tokens: int, max_seq_len: int) -> None:
+        self.prefill_backend.init_full_prefill_graph(max_req, max_tokens, max_seq_len)
+
+    def prepare_full_prefill_metadata(self, batch: ForwardBatch, num_tokens: int) -> None:
+        self.prefill_backend.prepare_full_prefill_metadata(batch, num_tokens)

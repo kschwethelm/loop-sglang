@@ -51,8 +51,19 @@ def get_metadata_buffer(
     return buffer
 
 
-def prepare_paged_metadata(batch: ForwardBatch, buffer: BaseCaptureData, page_size: int) -> None:
-    """Write directly into reusable buffers on the stream executing attention."""
+def prepare_paged_metadata(
+    batch: ForwardBatch,
+    buffer: BaseCaptureData,
+    page_size: int,
+    *,
+    swa_page_table: torch.Tensor | None = None,
+    swa_out_loc: torch.Tensor | None = None,
+    full_to_swa_index_mapping: torch.Tensor | None = None,
+) -> None:
+    """Write directly into reusable buffers on the stream executing attention.
+
+    The window page table has the full table's shape; swa_out_loc is only written in decode.
+    """
     bs = batch.padded_size
     max_pages = (max(batch.seq_lens_cpu) + page_size - 1) // page_size
     if batch.is_decode:
@@ -67,6 +78,10 @@ def prepare_paged_metadata(batch: ForwardBatch, buffer: BaseCaptureData, page_si
             0,
             page_size,
             buffer.cu_seqlens_q[: bs + 1],
+            swa_page_table,
+            full_to_swa_index_mapping,
+            batch.out_loc,
+            swa_out_loc,
         )
     else:
         extend_set_metadata(
@@ -80,4 +95,6 @@ def prepare_paged_metadata(batch: ForwardBatch, buffer: BaseCaptureData, page_si
             batch.seq_lens,
             batch.extend_lens,
             page_size,
+            swa_page_table,
+            full_to_swa_index_mapping,
         )

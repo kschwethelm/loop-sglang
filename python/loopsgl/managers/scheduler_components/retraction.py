@@ -16,7 +16,7 @@ from loopsgl.utils import align_down
 if TYPE_CHECKING:
     from loopsgl.core import Req
     from loopsgl.kvcache import BaseKVCachePool
-    from loopsgl.kvcache.sconv_pool import SconvStatePool
+    from loopsgl.kvcache.sconv_pool import RecurrentStatePool
     from loopsgl.managers.scheduler_components.cache import CacheManager
     from loopsgl.managers.scheduler_components.decode import DecodeManager
     from loopsgl.managers.scheduler_components.table import TableManager
@@ -29,7 +29,7 @@ class RetractionManager:
     table_manager: TableManager
     decode_manager: DecodeManager
     max_cpu_bytes: int
-    sconv_state_pool: SconvStatePool | None = None
+    sconv_state_pool: RecurrentStatePool | None = None
     watermark: float = 0.0
     min_free_slots_delay: int | None = None
     retracted_queue: List[Req] = field(default_factory=list)
@@ -131,7 +131,7 @@ class RetractionManager:
                 watermark=self.watermark,
                 has_running_reqs=self.table_manager.allocated_size > 0,
                 new_token_ratio=new_token_ratio,
-                running_reqs=tuple(self.decode_manager.running_reqs),
+                running_reqs=self.decode_manager.sorted_running_reqs(),
             )
         resumed: List[Req] = []
         while self.retracted_queue and self.table_manager.available_size > 0:

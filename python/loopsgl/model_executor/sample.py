@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, List, Sequence
+from typing import TYPE_CHECKING, Any, List, Sequence
 
 import torch
 
+from loopsgl.env import ENV
 from loopsgl.kernel.murmur_hash import murmur_hash32
 from loopsgl.layers.logits_processor import LogitsMetadata, LogitsProcessorOutput
 from loopsgl.layers.logprob_processor import compute_token_logprobs
@@ -347,6 +349,25 @@ def sample_with_random(
     return torch.searchsorted(cumulative, targets, right=True).squeeze(-1)
 
 
+@functools.cache
+def _get_argmax_jit() -> Any:
+    try:
+        from sglang.kernels.ops.sampling import argmax_jit
+
+        return argmax_jit
+    except ImportError:
+        return None
+
+
+def argmax(logits: torch.Tensor) -> torch.Tensor:
+    """Row-wise int32 argmax; a value tie takes the lowest index, as in torch.argmax."""
+    if logits.is_cuda:
+        argmax_jit = _get_argmax_jit()
+        if argmax_jit is not None and argmax_jit.can_argmax(logits):
+            return argmax_jit.argmax(logits, index_dtype=torch.int32)
+    return torch.argmax(logits, dim=-1).to(torch.int32)
+
+
 @dataclass
 class Sampler:
     device: torch.device
@@ -404,7 +425,7 @@ class Sampler:
         """
         with torch.cuda.nvtx.range("Sampler"):
             if args.temperatures is None:  # greedy sampling
-                return torch.argmax(logits, dim=-1)
+                return argmax(logits)
             if args.sampling_seeds is not None:
                 assert positions is not None
                 return self._sample_seeded(logits.float(), args, positions)
@@ -450,7 +471,11 @@ class Sampler:
         args: BatchSamplingArgs,
         output: LogitsProcessorOutput | None = None,
     ) -> LogitsProcessorOutput | None:
-        """Fill compact output scores from the original model distribution."""
+        """Fill compact output scores.
+
+        As in SGLang, the scores of a sampled batch include the temperature but not top-k and
+        top-p, unless RETURN_ORIGINAL_LOGPROB is set.
+        """
         if args.return_logprob is None:
             return output
         metadata = args.logits_metadata
@@ -468,8 +493,11 @@ class Sampler:
             logits.device, non_blocking=True
         )
         top_count = max(metadata.top_logprobs_nums[i] for i in rows)
+        scored_logits = logits[indices]
+        if args.temperatures is not None and not ENV.RETURN_ORIGINAL_LOGPROB:
+            scored_logits = scored_logits.float() / args.temperatures[indices][:, None]
         scores, values, token_ids = compute_token_logprobs(
-            logits[indices], tokens[indices], top_count
+            scored_logits, tokens[indices], top_count
         )
         output.next_token_logprobs = logits.new_zeros(logits.shape[0], dtype=torch.float32)
         output.next_token_logprobs[indices] = scores

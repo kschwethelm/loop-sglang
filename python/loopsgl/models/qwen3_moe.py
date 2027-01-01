@@ -20,6 +20,7 @@ from torch import nn
 from loopsgl.core import get_global_ctx
 from loopsgl.layers import RMSNormFused
 from loopsgl.layers.linear import ReplicatedLinear
+from loopsgl.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from loopsgl.layers.moe import FusedMoE
 from loopsgl.layers.quantization import QuantizationConfig
 from loopsgl.model_loader.weight_utils import default_weight_loader
@@ -173,14 +174,15 @@ class Qwen3MoeForCausalLM(BaseLLMModel):
         self.quant_config = quant_config
         self.model = Qwen3MoeModel(config, quant_config, prefix=add_prefix("model", prefix))
         self.lm_head = build_lm_head(config, self.model.embed_tokens, quant_config, prefix)
+        self.logits_processor = LogitsProcessor(config)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.embed_tokens
 
-    def forward(self) -> torch.Tensor:
-        output = self.model.forward(get_global_ctx().batch.input_ids)
-        logits = self.lm_head.forward(output)
-        return logits
+    def forward(self) -> LogitsProcessorOutput:
+        batch = get_global_ctx().batch
+        hidden_states = self.model.forward(batch.input_ids)
+        return self.logits_processor(batch.input_ids, hidden_states, self.lm_head, batch)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> Set[str]:
         stacked_params_mapping = [

@@ -76,6 +76,8 @@ class EnvClassSingleton:
     NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
     RETRACT_DECODE_STEPS = EnvInt(20)
     CLIP_MAX_NEW_TOKENS_ESTIMATION = EnvInt(4096)
+    # Score sampled tokens by the model's distribution, before the temperature is applied.
+    RETURN_ORIGINAL_LOGPROB = EnvBool(False)
     # Scales the projected decode peak that admits an ignore_eos request; values
     # below 1 count as 1, which admits by the projection as is.
     DECODE_PROJECTION_HEADROOM = EnvFloat(1.0)

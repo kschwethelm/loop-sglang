@@ -5,15 +5,16 @@ from typing import TYPE_CHECKING, Iterable, List, Sequence, Tuple
 
 from loopsgl.core import Req
 from loopsgl.env import ENV
-from loopsgl.kvcache.hybrid_radix_cache import HybridRadixCacheHandle
 from loopsgl.kvcache.prefill_budget import (
     DecodeProjection,
     DecodingRequest,
     PrefillBudget,
     estimate_swa_kv_tokens,
 )
+from loopsgl.kvcache.unified_radix_cache import UnifiedCacheHandle
 from loopsgl.managers.schedule_batch import ScheduleBatch
 from loopsgl.managers.scheduler_components.metrics_reporter import PrefillStats
+from loopsgl.managers.scheduler_components.schedule_policy import SchedulePlanner
 from loopsgl.utils import div_ceil, init_logger
 
 if TYPE_CHECKING:
@@ -68,6 +69,9 @@ class PrefillAdder:
     running_reqs: Sequence[Req] = ()
     can_run_list: List[Req] = field(default_factory=list)
     memory_budget: PrefillBudget | None = field(default=None, init=False)
+    # Whether a request of this batch stays unfinished, as SGLang's has_chunked_req. The others
+    # must then fit whole: they wait for its checkpoint instead of computing its prefix again.
+    has_chunked_req: bool = field(default=False, init=False)
     # Set when a committed request leaves no capacity, as SGLang's budget_state NO_TOKEN.
     no_token: bool = field(default=False, init=False)
     _running_decode_tokens: float | None = field(default=None, init=False)
@@ -316,29 +320,59 @@ class PrefillAdder:
         chunk_limit = remain_len if self.chunk_budget is None else self.chunk_budget
         return max(0, min(chunk_limit, available))
 
+    def _continuation_limit(self, req: Req) -> int:
+        """Size the next chunk of an admitted request by the free KV, or 0 to park it."""
+        remain_len = req.input_len - req.kv.kv_committed_len
+        max_len = remain_len if self.chunk_budget is None else min(remain_len, self.chunk_budget)
+        limit = self._swa_continuation_limit(req)
+        limit = max_len if limit is None else min(limit, max_len)
+        if self.memory_budget is not None:
+            limit = self.memory_budget.available_chunk_tokens(limit) or 0
+        else:
+            # Greedy admission has no budget, but the running decodes may have taken the
+            # rest of the prompt's room since its admission.
+            available = self.cache_manager.get_prefill_available_size(self.reserved_size)
+            limit = min(limit, available)
+        # The free rows of the request's last page need no memory. Without them, a request that
+        # owns the last page of the pool could never finish its prompt.
+        own_len = req.kv.kv_allocated_len - req.kv.kv_committed_len
+        return max(limit, min(own_len, max_len), 0)
+
+    def _floor_chunked_tokens(self, trunc_len: int) -> int:
+        """Round a truncated chunk down to where recurrent states can leave a checkpoint, as
+        SGLang's floor_chunked_tokens, but keep a chunk that would have no token left."""
+        if self.cache_manager.hybrid_cache is None:
+            return trunc_len
+        assert self.cache_manager.sconv_state_pool is not None
+        grid = self.cache_manager.sconv_state_pool.checkpoint_grid
+        return trunc_len // grid * grid or trunc_len
+
     def _branch_chunk_limit(self, req: Req, full_hit_len: int, cached_len: int) -> int | None:
         """End the first chunk where other prompts branched off, if no state is cached there.
 
         The prefill repeats the tokens up to the branch once and leaves a checkpoint, as in
         SGLang's _mamba_branch_cut.
         """
-        if self.chunk_budget is None:
-            return None  # without chunked prefill
+        if self.chunk_budget is None or self.has_chunked_req:
+            return None  # without chunked prefill, or with an unfinished request in the batch
         page_size = self.cache_manager.page_size
         if full_hit_len <= cached_len or req.input_len - full_hit_len < page_size:
             return None
         return full_hit_len - cached_len
 
     def _try_allocate_one(
-        self, req: Req, use_prefix_cache: bool = True
-    ) -> Tuple[BaseCacheHandle, int, int | None] | None:
+        self,
+        req: Req,
+        use_prefix_cache: bool = True,
+        use_host_cache: bool = True,
+        host_loaded: int = 0,
+    ) -> Tuple[BaseCacheHandle, int, int | None, int] | None:
         if self.table_manager.available_size == 0:
             return None
 
-        # TODO: consider host cache match case
-        handle = self.cache_manager.match_req(
+        handle, host_handle = self.cache_manager.match_req(
             req, max_len=None if use_prefix_cache else 0
-        ).cuda_handle
+        )
         cached_len = handle.cached_len
         if (
             self.chunk_budget is None
@@ -382,6 +416,21 @@ class PrefillAdder:
             req, extend_input_len=req.input_len - cached_len, cached_len=cached_len
         ):
             return self.cache_manager.unlock(handle)
+        load_back = host_handle is not None and use_host_cache
+        reusable_len = host_handle.cached_len if load_back else cached_len
+        if (
+            self.has_chunked_req
+            and chunk_limit is not None
+            and req.input_len - reusable_len > chunk_limit
+        ):
+            return self.cache_manager.unlock(handle)
+        # As SGLang's init_load_back: only for a request that the device can take.
+        if load_back:
+            assert isinstance(host_handle, UnifiedCacheHandle)
+            self.cache_manager.unlock(handle)
+            self.cache_manager.load_back(host_handle)
+            loaded = max(0, host_handle.cached_len - cached_len)
+            return self._try_allocate_one(req, use_host_cache=False, host_loaded=loaded)
 
         table_idx = self.table_manager.allocate()
         if cached_len > 0:  # NOTE: set the cached part
@@ -389,14 +438,18 @@ class PrefillAdder:
             page_entry = self.table_manager.page_table[table_idx][:cached_len]
             device_ids.copy_(req.fill_ids[:cached_len].pin_memory(), non_blocking=True)
             page_entry.copy_(handle.get_matched_indices())
-        if isinstance(handle, HybridRadixCacheHandle):
+        if isinstance(handle, UnifiedCacheHandle):
+            assert self.cache_manager.radix_cache is not None
+            self.cache_manager.radix_cache.record_hit(handle)
+        if self.cache_manager.hybrid_cache is not None:
+            assert isinstance(handle, UnifiedCacheHandle)
             req.kv.swa_evicted_seqlen = cached_len
-            req.kv.sconv_restore_slot = handle.node.state_slot
+            self.cache_manager.plan_state_restore(req, handle)
             branch_limit = self._branch_chunk_limit(req, handle.full_hit_len, cached_len)
             if branch_limit is not None:
                 chunk_limit = min(branch_limit, chunk_limit or branch_limit)
 
-        return handle, table_idx, chunk_limit
+        return handle, table_idx, chunk_limit, min(host_loaded, cached_len)
 
     def _add_one_req(
         self,
@@ -407,9 +460,12 @@ class PrefillAdder:
         chunk_limit: int | None = None,
     ) -> Req:
         remain_len = req.input_len - cached_len
-        chunk_size = remain_len if chunk_limit is None else min(chunk_limit, remain_len)
+        chunk_size = remain_len
+        if chunk_limit is not None and chunk_limit < remain_len:
+            chunk_size = self._floor_chunked_tokens(chunk_limit)
         self.admitted += 1
         is_chunked = chunk_size < remain_len
+        self.has_chunked_req |= is_chunked
         self.token_budget -= chunk_size
         if self.chunk_budget is not None:
             self.chunk_budget -= chunk_size
@@ -466,16 +522,9 @@ class PrefillAdder:
                 launches_before_result=self.forward_in_flight,
                 chunked_prefill_size=self.chunked_prefill_size,
             )
-            chunk_limit = self._swa_continuation_limit(req)
+            chunk_limit = self._continuation_limit(req)
             if chunk_limit == 0:
                 return None
-            if self.memory_budget is not None:
-                remain_len = req.input_len - req.kv.kv_committed_len
-                chunk_limit = self.memory_budget.available_chunk_tokens(
-                    remain_len if chunk_limit is None else chunk_limit
-                )
-                if chunk_limit is None:
-                    return None
             return self._add_one_req(
                 req=req,
                 cache_handle=req.kv.cache_handle,
@@ -487,11 +536,12 @@ class PrefillAdder:
         if self.no_token:
             return None
         if resource := self._try_allocate_one(req):
-            cache_handle, table_idx, chunk_limit = resource
+            cache_handle, table_idx, chunk_limit, host_cached_tokens = resource
             self.log_hit_tokens += cache_handle.cached_len
             # Only calculate cached_tokens once: a retracted request may match its own prefix.
             if req.retraction_count == 0:
                 req.cached_tokens = cache_handle.cached_len
+                req.host_cached_tokens = host_cached_tokens
             added = self._add_one_req(
                 req=req,
                 cache_handle=cache_handle,
@@ -517,6 +567,11 @@ class PrefillManager:
     reserve_decode: bool = False
     chunk_budget: int | None = None
     pending_list: List[Req] = field(default_factory=list)
+    schedule_policy: str = "fcfs"
+    schedule_planner: SchedulePlanner = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.schedule_planner = SchedulePlanner(self.schedule_policy, self.cache_manager)
 
     def add_one_req(self, req: TokenizedGenerateReqInput) -> None:
         self.pending_list.append(
@@ -563,6 +618,13 @@ class PrefillManager:
         ):
             return None
 
+        # Chunked requests stay ahead of the ranked ones.
+        num_chunked = sum(req.kv.holds_kv for req in self.pending_list)
+        if allow_new_requests and self.table_manager.available_size > 0:
+            self.pending_list[num_chunked:] = self.schedule_planner.calc_priority(
+                self.pending_list[num_chunked:]
+            )
+
         adder = PrefillAdder(
             token_budget=prefill_budget,
             chunk_budget=self.chunk_budget,
@@ -575,7 +637,7 @@ class PrefillManager:
             forward_in_flight=forward_in_flight,
             chunked_prefill_size=self.chunk_budget or -1,
             new_token_ratio=new_token_ratio,
-            running_reqs=tuple(self.decode_manager.running_reqs),
+            running_reqs=self.decode_manager.sorted_running_reqs(),
         )
         reqs: List[Req] = []
         chunked_list: List[Req] = []
@@ -601,6 +663,11 @@ class PrefillManager:
                 num_running_reqs=len(self.decode_manager.running_reqs),
             ),
         )
+
+    @property
+    def has_chunked_req(self) -> bool:
+        """Whether a partly prefilled request waits for its next chunk."""
+        return any(req.kv.holds_kv for req in self.pending_list)
 
     def abort_req(self, uid: int) -> Req | None:
         for i, req in enumerate(self.pending_list):

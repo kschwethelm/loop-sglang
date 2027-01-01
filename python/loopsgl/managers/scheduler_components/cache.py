@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import Iterable, List, Tuple
+from typing import Dict, Iterable, List, Sequence, Tuple
 
 import torch
 
@@ -16,13 +16,19 @@ from loopsgl.kvcache import (
 )
 from loopsgl.kvcache.advance import retire_window_rows
 from loopsgl.kvcache.allocator import BaseTokenToKVPoolAllocator, SWATokenToKVPoolAllocator
-from loopsgl.kvcache.hybrid_radix_cache import HybridRadixCache, HybridRadixCacheHandle
+from loopsgl.kvcache.hicache_controller import DevicePool, HiCacheController
+from loopsgl.kvcache.host_memory import HICACHE_HOST_MEMORY_FRACTION
 from loopsgl.kvcache.last_exited import LastExitedKVCache
 from loopsgl.kvcache.no_prefix_cache import NoPrefixCache
-from loopsgl.kvcache.sconv_pool import SconvStatePool, sconv_track_interval
+from loopsgl.kvcache.sconv_pool import RecurrentStatePool, sconv_track_interval
 from loopsgl.kvcache.swa_memory_pool import SWAKVPool
+from loopsgl.kvcache.unified_cache.components import ComponentType
+from loopsgl.kvcache.unified_radix_cache import UnifiedCacheHandle, UnifiedRadixCache
 from loopsgl.model_executor.sample import make_device_tensor
 from loopsgl.utils import align_down, div_ceil
+
+# As SGLang's default --hicache-ratio.
+DEFAULT_HICACHE_RATIO = 2.0
 
 
 class CacheManager:
@@ -36,7 +42,7 @@ class CacheManager:
         prefill_loop_steps: int | None = None,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator | None = None,
         sliding_window_size: int = -1,
-        sconv_state_pool: SconvStatePool | None = None,
+        sconv_state_pool: RecurrentStatePool | None = None,
     ) -> None:
         # Page 0 is reserved for padding; the allocator hands out page-aligned locations.
         device = page_table.device
@@ -60,9 +66,11 @@ class CacheManager:
             sconv_state_pool=sconv_state_pool,
             sliding_window_size=sliding_window_size,
         )
-        self.hybrid_cache = (
-            self.prefix_cache if isinstance(self.prefix_cache, HybridRadixCache) else None
+        self.radix_cache = (
+            self.prefix_cache if isinstance(self.prefix_cache, UnifiedRadixCache) else None
         )
+        # The radix cache of a model with recurrent states, whose prefixes end at checkpoints.
+        self.hybrid_cache = self.radix_cache if sconv_state_pool is not None else None
         self.sconv_track_interval = sconv_track_interval(page_size)
         self.sliding_window_size = sliding_window_size
         self.device = device
@@ -77,7 +85,9 @@ class CacheManager:
     def match_req(self, req: Req, max_len: int | None = None) -> MatchResult:
         input_len = req.input_len
         assert input_len > 0, "Input length must be greater than 0."
-        return self.prefix_cache.match_prefix(req.fill_ids[: input_len - 1][:max_len])
+        return self.prefix_cache.match_prefix(
+            req.fill_ids[: input_len - 1][:max_len], req.extra_key
+        )
 
     @property
     def available_size(self) -> int:
@@ -93,7 +103,8 @@ class CacheManager:
     def swa_available_size(self) -> int:
         """Count SWA tokens that are free or that the prefix cache can give up."""
         assert self.swa_allocator is not None
-        evictable = self.hybrid_cache.swa_size_info.evictable_size if self.hybrid_cache else 0
+        cache = self.radix_cache
+        evictable = cache.swa.evictable_size if cache is not None and cache.swa is not None else 0
         return self.swa_allocator.swa_available_size() + evictable
 
     @property
@@ -197,7 +208,8 @@ class CacheManager:
             return
         allocator.free_group_begin()
         try:
-            for req in reqs:
+            # Nodes split in this order, and all tensor-parallel ranks must evict the same ones.
+            for req in sorted(reqs, key=lambda req: req.uid):
                 if req.decode_batch_idx >= 1:
                     self._release_checkpoints(req)
                     self.retire_window(req, req.total_len - 1)
@@ -228,9 +240,7 @@ class CacheManager:
         if kv.sconv_checkpoints:
             retain_floor = kv.sconv_checkpoints[0][0] - self.sliding_window_size
         handle = kv.cache_handle
-        if isinstance(handle, HybridRadixCacheHandle) and (
-            handle.swa_lock_start < handle.cached_len
-        ):
+        if isinstance(handle, UnifiedCacheHandle) and (handle.swa_lock_start < handle.cached_len):
             floor = pre_len - self.sliding_window_size
             floor = floor if retain_floor is None else min(floor, retain_floor)
             start = min(align_down(floor, self.page_size), handle.cached_len)
@@ -255,12 +265,16 @@ class CacheManager:
         replace reuses the slot of the request's previous checkpoint: every forward that reads or
         writes a slot runs in launch order.
         """
-        assert self.hybrid_cache is not None and self.sconv_state_pool is not None
         checkpoints = req.kv.sconv_checkpoints
-        if replace and checkpoints:
-            slot = checkpoints.pop()[1]
-        else:
-            slot = self.sconv_state_pool.alloc_slot()
+        slot = checkpoints.pop()[1] if replace and checkpoints else self._alloc_state_slot()
+        if slot is not None:
+            checkpoints.append((seqlen, slot))
+        return slot
+
+    def _alloc_state_slot(self) -> int | None:
+        """Take a free slot, or that of the least recently used state in the prefix cache."""
+        assert self.hybrid_cache is not None and self.sconv_state_pool is not None
+        slot = self.sconv_state_pool.alloc_slot()
         if slot is None:
             evicted = self.hybrid_cache.evict_state()
             if evicted is None:
@@ -268,8 +282,106 @@ class CacheManager:
             self._free(evicted, full_only=True)
             slot = self.sconv_state_pool.alloc_slot()
             assert slot is not None
-        checkpoints.append((seqlen, slot))
         return slot
+
+    def plan_state_restore(self, req: Req, handle: UnifiedCacheHandle) -> None:
+        """Let the first prefill of a request copy the states of its prefix, which stay locked
+        until then."""
+        assert self.hybrid_cache is not None and self.hybrid_cache.mamba is not None
+        if handle.cached_len > 0:
+            self.hybrid_cache.lock_state(handle)
+            req.kv.sconv_restore_slot = self.hybrid_cache.mamba.data(handle.node).value
+
+    def take_state_restore(self, req: Req) -> int | None:
+        """Return the slot of a planned copy, which is launched before any reuse of the slot."""
+        slot, req.kv.sconv_restore_slot = req.kv.sconv_restore_slot, None
+        if slot is not None:
+            assert self.hybrid_cache is not None
+            assert isinstance(req.kv.cache_handle, UnifiedCacheHandle)
+            self.hybrid_cache.lock_state(req.kv.cache_handle, unlock=True)
+        return slot
+
+    # ======================= Host cache ========================
+    def init_hicache(
+        self,
+        streams: Sequence[torch.cuda.Stream],
+        *,
+        available_bytes: int,
+        ratio: float | None,
+        size_gb: int,
+        write_policy: str,
+    ) -> int:
+        """Add a host cache to the radix cache, and return its size in bytes.
+
+        It holds ratio times the rows of every device pool, or size_gb in the same proportions.
+        Without either, the ratio is 2 or what fits in a share of the available bytes.
+        """
+        assert self.radix_cache is not None and self.version_pool is None
+        kv_cache = self.token_to_kv_pool_allocator.get_kvcache()
+        pools: Dict[ComponentType, DevicePool] = {ComponentType.FULL: kv_cache}
+        if self.swa_allocator is not None:
+            assert isinstance(kv_cache, SWAKVPool)
+            pools[ComponentType.FULL] = kv_cache.full_kv_pool
+            pools[ComponentType.SWA] = kv_cache.swa_kv_pool
+        if self.sconv_state_pool is not None:
+            pools[ComponentType.MAMBA] = self.sconv_state_pool
+        device_bytes = sum(pool.num_host_rows * pool.host_row_bytes for pool in pools.values())
+        if size_gb > 0:
+            ratio = size_gb * 1e9 / device_bytes
+        elif ratio is None:
+            fitting = HICACHE_HOST_MEMORY_FRACTION * available_bytes / device_bytes
+            ratio = min(DEFAULT_HICACHE_RATIO, fitting)
+        if device_bytes * ratio > available_bytes:
+            raise ValueError(
+                f"Not enough host memory for the hierarchical cache: {device_bytes * ratio / 1e9:.1f}"
+                f" GB requested per rank, {available_bytes / 1e9:.1f} GB available. "
+                "Reduce --hicache-ratio or --hicache-size."
+            )
+        controller = HiCacheController(self.device, streams)
+        self.radix_cache.init_hicache(controller, pools, ratio, write_policy)
+        return int(device_bytes * ratio)
+
+    def load_back(self, handle: UnifiedCacheHandle) -> bool:
+        """Copy what the device lacks of a prefix from the host, if it fits without the KV of
+        running requests."""
+        cache = self.radix_cache
+        assert cache is not None
+        load = cache.prepare_load_back(handle)
+        full_size, swa_size = load.num_full_tokens, load.num_swa_tokens
+        rows: Tuple[torch.Tensor, torch.Tensor | None, int | None] | None = None
+        try:
+            if full_size <= self.available_size and (
+                swa_size == 0 or swa_size <= self.swa_available_size
+            ):
+                rows = self._alloc_load_back(full_size, swa_size, load.needs_state)
+        finally:
+            cache.finish_load_back(load, *(rows or ()))
+        return rows is not None
+
+    def _alloc_load_back(
+        self, full_size: int, swa_size: int, needs_state: bool
+    ) -> Tuple[torch.Tensor, torch.Tensor | None, int | None] | None:
+        state_slot = self._alloc_state_slot() if needs_state else None
+        if needs_state and state_slot is None:
+            return None
+        full_rows = torch.empty(0, dtype=torch.int32, device=self.device)
+        if full_size > 0:
+            swa_tail_len = 0 if self.swa_allocator is not None else None
+            full_rows = self._allocate(full_size // self.page_size, swa_tail_len=swa_tail_len)
+        swa_rows = None
+        if swa_size > 0:
+            assert self.swa_allocator is not None
+            self._evict_swa_for(swa_size)
+            swa_rows = self.swa_allocator.swa_attn_allocator.alloc(swa_size)
+            assert swa_rows is not None
+        return full_rows, swa_rows, state_slot
+
+    def _evict_swa_for(self, swa_size: int) -> None:
+        """Evict window KV of the prefix cache until swa_size tokens are free, if it can."""
+        assert self.radix_cache is not None and self.swa_allocator is not None
+        deficit = swa_size - self.swa_allocator.swa_available_size()
+        if deficit > 0 and swa_size <= self.swa_available_size:
+            self._free(self.radix_cache.evict_swa(deficit), full_only=True)
 
     def _release_checkpoints(self, req: Req) -> None:
         for _, slot in req.kv.sconv_checkpoints:
@@ -299,6 +411,7 @@ class CacheManager:
         )
         req.kv.reclaimed_versions = 0
         self._release_checkpoints(req)
+        self.take_state_restore(req)
         self.unlock(handle)
 
     def allocate_paged(
@@ -395,7 +508,9 @@ class CacheManager:
         insert_ids = req.get_token_ids()[:insert_len]
         assert len(insert_ids) == insert_len
         page_indices = self.page_table[req.kv.req_pool_idx, :insert_len]
-        cached_len, new_handle = self.prefix_cache.insert_prefix(insert_ids, page_indices)
+        cached_len, new_handle = self.prefix_cache.insert_prefix(
+            insert_ids, page_indices, req.extra_key
+        )
         # unlock until all operations on handle is done
         self.unlock(old_handle)
         # this part is already in the prefix cache, free it
@@ -437,6 +552,7 @@ class CacheManager:
             cached_len, new_handle = self.hybrid_cache.insert_prefix(
                 token_ids[:insert_len],
                 page_indices,
+                req.extra_key,
                 protected_len=old_handle.cached_len,
                 swa_evicted_seqlen=kv.swa_evicted_seqlen,
                 state_slot=slot,
@@ -467,6 +583,8 @@ class CacheManager:
             self.prefix_cache.evict(self.prefix_cache.size_info.evictable_size),
             full_only=self.hybrid_cache is not None,
         )
+        if self.radix_cache is not None:
+            self.radix_cache.clear_host()
         self.check_integrity()
 
     def check_integrity(self) -> None:
@@ -481,7 +599,8 @@ class CacheManager:
             )
         if self.swa_allocator is not None:
             allocator = self.swa_allocator
-            cached = self.hybrid_cache.swa_size_info.total_size if self.hybrid_cache else 0
+            cache = self.radix_cache
+            cached = cache.swa.size_info.total_size if cache is not None and cache.swa else 0
             if (
                 allocator.swa_available_size() + cached != allocator.size_swa
                 or int(allocator.full_to_swa_index_mapping[:-1].count_nonzero()) != cached
@@ -492,9 +611,11 @@ class CacheManager:
                     f" {cached} in the prefix cache."
                 )
         if self.hybrid_cache is not None:
-            pool = self.hybrid_cache.state_pool
-            if len(pool.free_slots) + len(self.hybrid_cache.state_lru) != pool.num_checkpoints:
-                raise RuntimeError("Short-convolution state accounting failed.")
+            mamba = self.hybrid_cache.mamba
+            assert mamba is not None
+            pool = mamba.state_pool
+            if len(pool.free_slots) + mamba.size_info.total_size != pool.num_checkpoints:
+                raise RuntimeError("Recurrent state accounting failed.")
         if self.version_pool is not None:
             pool = self.version_pool
             expected = pool.num_kv_slots - 1 - cache_pages * pool.slots_per_token
@@ -665,12 +786,8 @@ class CacheManager:
         self._evict(deficit)
         allocator = self.token_to_kv_pool_allocator
         need_size = needed_pages * self.page_size
-        if self.hybrid_cache is not None:
-            assert self.swa_allocator is not None
-            swa_size = need_size if swa_tail_len is None else swa_tail_len
-            swa_deficit = swa_size - self.swa_allocator.swa_available_size()
-            if swa_deficit > 0 and swa_size <= self.swa_available_size:
-                self._free(self.hybrid_cache.evict_swa(swa_deficit), full_only=True)
+        if self.radix_cache is not None and self.swa_allocator is not None:
+            self._evict_swa_for(need_size if swa_tail_len is None else swa_tail_len)
         if swa_tail_len is not None:
             assert self.swa_allocator is not None
             allocated = self.swa_allocator.alloc_swa_tail(need_size, swa_tail_len)

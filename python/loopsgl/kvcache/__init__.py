@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from loopsgl.models import ModelConfig
 
     from .allocator import BaseTokenToKVPoolAllocator, SWATokenToKVPoolAllocator
-    from .sconv_pool import SconvStatePool
+    from .sconv_pool import RecurrentStatePool
 
 from .base import (
     BaseCacheHandle,
@@ -116,26 +116,22 @@ def create_prefix_cache(
     disable_radix_cache: bool = False,
     *,
     swa_allocator: SWATokenToKVPoolAllocator | None = None,
-    sconv_state_pool: SconvStatePool | None = None,
+    sconv_state_pool: RecurrentStatePool | None = None,
     sliding_window_size: int = -1,
 ) -> BasePrefixCache:
-    """Create the radix cache, its hybrid variant, or its no-prefix-reuse implementation."""
+    """Create the radix cache or its no-prefix-reuse implementation."""
     if disable_radix_cache:
         from .no_prefix_cache import NoPrefixCache
 
         return NoPrefixCache(device=device)
-    if swa_allocator is not None:
-        from .hybrid_radix_cache import HybridRadixCache
+    if swa_allocator is not None and (sliding_window_size < 1 or sconv_state_pool is None):
+        raise ValueError(
+            "With hybrid SWA memory, the radix cache requires a sliding window and "
+            "short-convolution states."
+        )
+    from .unified_radix_cache import UnifiedRadixCache
 
-        if sliding_window_size < 1 or sconv_state_pool is None:
-            raise ValueError(
-                "With hybrid SWA memory, the radix cache requires a sliding window and "
-                "short-convolution states."
-            )
-        return HybridRadixCache(device, swa_allocator, sconv_state_pool, sliding_window_size)
-    from .radix_cache import RadixPrefixCache
-
-    return RadixPrefixCache(device=device)
+    return UnifiedRadixCache(device, swa_allocator, sconv_state_pool, sliding_window_size)
 
 
 __all__ = [

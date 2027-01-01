@@ -6,6 +6,8 @@ from typing import Literal
 
 from loopsgl.model_executor import EngineConfig
 
+HICACHE_WRITE_POLICIES = ("write_back", "write_through", "write_through_selective")
+
 
 def _get_pid_suffix() -> str:
     import os
@@ -40,11 +42,16 @@ class SchedulerConfig(EngineConfig):
     chunked_prefill_size: int = 8192
     min_free_slots_delay: int | None = None
     watermark: float = 0.0
+    schedule_policy: str = "fcfs"
     admission_policy: str = "new_token_ratio"
     schedule_conservativeness: float = 1.0
     retraction_mode: str = "offload"
     retraction_cpu_memory_gb: float = 16.0
     disable_radix_cache: bool = False
+    enable_hierarchical_cache: bool = False
+    hicache_ratio: float | None = None
+    hicache_size: int = 0
+    hicache_write_policy: str = "write_through"
     enable_cuda_event_timing: bool = False
     decode_log_interval: int = 40
     reasoning_parser: str | None = None
@@ -58,7 +65,10 @@ class SchedulerConfig(EngineConfig):
                 self, "scheduler", "cdb" if self.loop_params.exit_threshold is not None else "cb"
             )
         if self.loop_cache_policy is None and self.scheduler == "cdb":
-            object.__setattr__(self, "loop_cache_policy", "last_exited")
+            # Dory 2.0 has no last-exited KV. Its loop count is known before the first loop, so
+            # shared KV holds the same loops as in CB.
+            policy = "shared" if self.model_config.has_gdp_state else "last_exited"
+            object.__setattr__(self, "loop_cache_policy", policy)
         super().__post_init__()
         if self.scheduler not in {"cb", "cdb"}:
             raise ValueError("scheduler must be 'cb' or 'cdb'.")
@@ -98,6 +108,17 @@ class SchedulerConfig(EngineConfig):
             raise ValueError("retraction_mode must be 'none', 'recompute', or 'offload'.")
         if not isfinite(self.retraction_cpu_memory_gb) or self.retraction_cpu_memory_gb <= 0:
             raise ValueError("retraction_cpu_memory_gb must be finite and positive.")
+        if self.enable_hierarchical_cache:
+            if self.disable_radix_cache:
+                raise ValueError("--enable-hierarchical-cache requires the radix cache.")
+            if self.loop_cache_policy == "last_exited":
+                raise ValueError("--enable-hierarchical-cache does not support last-exited KV.")
+        if self.hicache_ratio is not None and not 0 < self.hicache_ratio < float("inf"):
+            raise ValueError("hicache_ratio must be finite and positive.")
+        if self.hicache_size < 0:
+            raise ValueError("hicache_size must be non-negative.")
+        if self.hicache_write_policy not in HICACHE_WRITE_POLICIES:
+            raise ValueError(f"hicache_write_policy must be one of {HICACHE_WRITE_POLICIES}.")
         # Only an explicit prompt depth can differ from the decode depth.
         if self.loop_params.prefill_loop_steps is not None:
             prefill, decode = self.model_config.prefill_loop_steps, self.model_config.loop_steps

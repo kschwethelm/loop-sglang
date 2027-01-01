@@ -34,6 +34,7 @@ from loopsgl.utils.hf_transformers import get_tokenizer
 
 if TYPE_CHECKING:
     from fastapi import BackgroundTasks, Request
+    from transformers import PreTrainedTokenizerBase
 
     from loopsgl.core import SamplingParams
     from loopsgl.server_args import ServerArgs
@@ -41,6 +42,57 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 _REQUEST_STATE_WAIT_TIMEOUT = 4.0
+
+
+# Adapted from SGLang v1.0.1: convert_logprob_style, detokenize_logprob_tokens and
+# detokenize_top_logprobs_tokens in python/sglang/srt/managers/tokenizer_manager.py.
+# Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
+def format_logprobs(
+    scores: LogprobOutput, top_logprobs_num: int, tokenizer: PreTrainedTokenizerBase | None = None
+) -> dict[str, list]:
+    """Return scores under SGLang's meta_info names as (logprob, token_id, token_text) triples.
+
+    The token text is None without a tokenizer.
+    """
+
+    def triples(values: list[float | None], token_ids: list[int]) -> list[tuple]:
+        # Each ID is its own sequence, since a flat list decodes to one string.
+        texts = (
+            tokenizer.batch_decode([[token_id] for token_id in token_ids])
+            if tokenizer is not None and token_ids
+            else [None] * len(token_ids)
+        )
+        return list(zip(values, token_ids, texts, strict=True))
+
+    result: dict[str, list] = {}
+    for prefix in ("input", "output"):
+        values = getattr(scores, f"{prefix}_token_logprobs_val") or []
+        token_ids = getattr(scores, f"{prefix}_token_logprobs_idx") or []
+        result[f"{prefix}_token_logprobs"] = triples(values, token_ids)
+        if top_logprobs_num:
+            rows = zip(
+                getattr(scores, f"{prefix}_top_logprobs_val") or [],
+                getattr(scores, f"{prefix}_top_logprobs_idx") or [],
+                strict=True,
+            )
+            result[f"{prefix}_top_logprobs"] = [
+                triples(row, ids) if row is not None else None for row, ids in rows
+            ]
+    return result
+
+
+def extend_logprobs(
+    total: dict[str, list],
+    reply: StrOutput,
+    top_logprobs_num: int,
+    tokenizer: PreTrainedTokenizerBase | None = None,
+) -> dict[str, list]:
+    """Append a reply's formatted scores to those of the earlier replies."""
+    # An abort carries no scores.
+    scores = reply.logprobs if isinstance(reply, ScoredStrOutput) else LogprobOutput()
+    for name, rows in format_logprobs(scores, top_logprobs_num, tokenizer).items():
+        total.setdefault(name, []).extend(rows)
+    return total
 
 
 @dataclass
@@ -105,34 +157,19 @@ class ReqState(LogprobOutput):
             getattr(self, idx_name).extend(indices)
 
     def logprob_meta_info(self, completion_tokens: int) -> dict[str, Any]:
+        """Check that the scores received so far are complete, and format them."""
         if self.score_completion_tokens != completion_tokens:
             raise ValueError("Completed request has missing output logprobs.")
         if 0 <= self.logprob_start_len < self.prompt_tokens and not self.input_logprobs_received:
             raise ValueError("Completed request has missing input logprobs.")
-        result = {}
-        for prefix in ("input_token", "output_token"):
-            values = getattr(self, f"{prefix}_logprobs_val") or []
-            indices = getattr(self, f"{prefix}_logprobs_idx") or []
-            result[f"{prefix}_logprobs"] = [
-                (val, idx, None) for val, idx in zip(values, indices, strict=True)
-            ]
+        result = format_logprobs(self, self.top_logprobs_num)
         if self.top_logprobs_num:
-            for prefix in ("input_top", "output_top"):
-                rows = []
-                values = getattr(self, f"{prefix}_logprobs_val") or []
-                indices = getattr(self, f"{prefix}_logprobs_idx") or []
-                if len(values) != len(result[f"{prefix.removesuffix('_top')}_token_logprobs"]):
+            for prefix in ("input", "output"):
+                rows = result[f"{prefix}_top_logprobs"]
+                if len(rows) != len(result[f"{prefix}_token_logprobs"]):
                     raise ValueError("Missing top-logprob positions.")
-                for vals, ids in zip(values, indices, strict=True):
-                    if vals is None:
-                        if ids is not None:
-                            raise ValueError("Unscored input position has top-token IDs.")
-                        rows.append(None)
-                    else:
-                        if ids is None or len(vals) != self.top_logprobs_num:
-                            raise ValueError("Incomplete top-logprob response.")
-                        rows.append([(val, idx, None) for val, idx in zip(vals, ids, strict=True)])
-                result[f"{prefix}_logprobs"] = rows
+                if any(row is not None and len(row) != self.top_logprobs_num for row in rows):
+                    raise ValueError("Incomplete top-logprob response.")
         return result
 
 
@@ -298,8 +335,9 @@ class TokenizerManager:
 
         # Scoring, forced decoding and exit replay need their exact output budget,
         # so --allow-auto-truncate never lowers it.
+        scores_input = obj.return_logprob and 0 <= obj.logprob_start_len < len(input_ids)
         exact_budget = (
-            obj.return_logprob
+            scores_input
             or params.trace_decode_token_ids is not None
             or params.replay_exit_depths is not None
         )
@@ -327,6 +365,8 @@ class TokenizerManager:
                 raise ValueError(error_msg)
 
         vocab_size = self.server_args.model_config.vocab_size
+        if input_ids.min().item() < 0 or input_ids.max().item() >= vocab_size:
+            raise ValueError("Input token ID is outside the model vocabulary.")
         if not isinstance(obj.return_logprob, bool):
             raise ValueError("return_logprob must be a boolean.")
         if not isinstance(obj.require_reasoning, bool):
@@ -345,7 +385,8 @@ class TokenizerManager:
             raise ValueError("top_logprobs_num must be between zero and the vocabulary size.")
         if not obj.return_logprob and (obj.logprob_start_len != -1 or obj.top_logprobs_num):
             raise ValueError("Input/top logprobs require return_logprob=True.")
-        if obj.return_logprob or params.trace_decode_token_ids is not None:
+        # The scores of output tokens alone need no special configuration.
+        if scores_input or params.trace_decode_token_ids is not None:
             config = self.server_args
             if (
                 not config.disable_radix_cache
@@ -353,19 +394,33 @@ class TokenizerManager:
                 or config.chunked_prefill_size > 0
             ):
                 raise ValueError(
-                    "Logprobs/forced decoding require disable_radix_cache=True, retraction_mode='none', and chunked_prefill_size=-1."
+                    "Input logprobs/forced decoding require disable_radix_cache=True, retraction_mode='none', and chunked_prefill_size=-1."
                 )
-            if params.max_new_tokens == 0:
-                raise ValueError("Logprobs/forced decoding require max_new_tokens of at least 1.")
-            if input_ids.min().item() < 0 or input_ids.max().item() >= vocab_size:
-                raise ValueError("Input token ID is outside the model vocabulary.")
-            if 0 <= obj.logprob_start_len < len(input_ids) and (
+            if scores_input and (
                 config.loop_cache_policy == "shared"
                 or config.loop_params.exit_threshold is not None
             ):
                 raise ValueError(
                     "Shared-KV and early-exit scoring require output logprobs with forced decoding."
                 )
+        if params.max_new_tokens == 0 and (
+            obj.return_logprob or params.trace_decode_token_ids is not None
+        ):
+            raise ValueError("Logprobs/forced decoding require max_new_tokens of at least 1.")
+        if (num_loops := params.num_loops) is not None:
+            if not self.server_args.model_config.supports_request_loops:
+                raise ValueError("This model does not support num_loops.")
+            if (
+                isinstance(num_loops, bool)
+                or not isinstance(num_loops, int)
+                or not 1 <= num_loops <= self.max_loop_depth
+            ):
+                raise ValueError(
+                    f"num_loops must be an integer between 1 and {self.max_loop_depth}, "
+                    "the server's loop count."
+                )
+        elif self.server_args.model_config.supports_request_loops:
+            params.num_loops = self.max_loop_depth
         depths = params.replay_exit_depths
         if depths is not None:
             if params.max_new_tokens is None:
@@ -454,15 +509,15 @@ class TokenizerManager:
 
     # Adapted from SGLang main (commit 833eee7): python/sglang/srt/managers/tokenizer_manager.py.
     # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
-    # Removed features: batched requests with a list of request IDs.
-    def create_abort_task(self, obj: GenerateReqInput) -> BackgroundTasks:
+    def create_abort_task(self, obj: GenerateReqInput | list[GenerateReqInput]) -> BackgroundTasks:
         from fastapi import BackgroundTasks
 
         # Abort the request if the client is disconnected.
         async def abort_request() -> None:
             await asyncio.sleep(2)
-            if obj.uid in self.rid_to_state and not self.closed:
-                await self._abort_quietly(obj.uid)
+            for request in obj if isinstance(obj, list) else [obj]:
+                if request.uid in self.rid_to_state and not self.closed:
+                    await self._abort_quietly(request.uid)
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)

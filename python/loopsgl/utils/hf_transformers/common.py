@@ -8,12 +8,17 @@ from huggingface_hub import snapshot_download
 from tqdm.asyncio import tqdm
 from transformers import AutoConfig, GenerationConfig, PretrainedConfig
 
-from loopsgl.configs import DoryConfig, HuginnConfig, OuroConfig
+from loopsgl.configs import Dory2Config, DoryConfig, HuginnConfig, OuroConfig
 
 # Adapted from SGLang v0.5.20: python/sglang/srt/utils/hf_transformers/common.py.
 # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
 # get_config loads these classes even where Transformers has a native config of the same type.
-_CONFIG_CLASSES: List[Type[PretrainedConfig]] = [OuroConfig, HuginnConfig, DoryConfig]
+_CONFIG_CLASSES: List[Type[PretrainedConfig]] = [
+    OuroConfig,
+    HuginnConfig,
+    DoryConfig,
+    Dory2Config,
+]
 _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
     cls.model_type: cls for cls in _CONFIG_CLASSES
 }

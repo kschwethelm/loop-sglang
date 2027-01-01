@@ -12,8 +12,8 @@ import torch
 
 from loopsgl.core import ForwardBatch, Req
 from loopsgl.env import ENV
-from loopsgl.kvcache.hybrid_radix_cache import HybridRadixCacheHandle
 from loopsgl.kvcache.sconv_pool import SconvCheckpoints
+from loopsgl.kvcache.unified_radix_cache import UnifiedCacheHandle
 from loopsgl.model_executor.sample import (
     BatchSamplingArgs,
     make_device_tensor,
@@ -39,6 +39,7 @@ class ScheduleBatch:
     extend_lens: torch.Tensor = field(init=False)
     seq_lens_cpu: Tuple[int, ...] = field(init=False)
     extend_lens_cpu: Tuple[int, ...] = field(init=False)
+    loop_counts: torch.Tensor | None = field(default=None, init=False)
     sampling_info: BatchSamplingArgs = field(init=False)
     vocab_size: int = field(init=False)
     initialized: bool = field(default=False, init=False)
@@ -50,6 +51,13 @@ class ScheduleBatch:
     @property
     def is_prefill(self) -> bool:
         return self.phase == "prefill"
+
+    @property
+    def loop_counts_cpu(self) -> Tuple[int, ...] | None:
+        """The loop counts of the requests, or None for a model without them."""
+        if self.reqs[0].sampling_params.num_loops is None:
+            return None
+        return tuple(req.sampling_params.num_loops for req in self.reqs)
 
     def prepare(self, sampler: Sampler, *, prepare_sampling: bool = True) -> None:
         if self.initialized:
@@ -66,6 +74,8 @@ class ScheduleBatch:
             if self.is_prefill
             else torch.ones_like(self.seq_lens)
         )
+        if (loop_counts := self.loop_counts_cpu) is not None:
+            self.loop_counts = make_device_tensor(list(loop_counts), torch.int32, sampler.device)
         self.sampling_info = sampler.prepare(self) if prepare_sampling else BatchSamplingArgs(None)
         self.vocab_size = sampler.vocab_size
         self.initialized = True
@@ -80,6 +90,8 @@ class ScheduleBatch:
         self.req_pool_indices = self.req_pool_indices[indices]
         self.seq_lens = self.seq_lens[indices]
         self.extend_lens = self.extend_lens[indices]
+        if self.loop_counts is not None:
+            self.loop_counts = self.loop_counts[indices]
         self.seq_lens_cpu = tuple(self.seq_lens_cpu[i] for i in keep_indices)
         self.extend_lens_cpu = tuple(self.extend_lens_cpu[i] for i in keep_indices)
         self.sampling_info = self.sampling_info.filter_batch(
@@ -112,6 +124,8 @@ class ScheduleBatch:
         self.req_pool_indices = torch.cat([self.req_pool_indices, other.req_pool_indices])
         self.seq_lens = torch.cat([self.seq_lens, other.seq_lens])
         self.extend_lens = torch.cat([self.extend_lens, other.extend_lens])
+        if self.loop_counts is not None:
+            self.loop_counts = torch.cat([self.loop_counts, other.loop_counts])
         self.seq_lens_cpu += other.seq_lens_cpu
         self.extend_lens_cpu += other.extend_lens_cpu
         # Keep sampling order stable when an older offloaded request returns.
@@ -127,6 +141,8 @@ class ScheduleBatch:
             extend_lens=self.extend_lens,
             seq_lens_cpu=self.seq_lens_cpu,
             extend_lens_cpu=self.extend_lens_cpu,
+            loop_counts=self.loop_counts,
+            loop_counts_cpu=self.loop_counts_cpu,
         )
 
     def maybe_evict_swa(
@@ -152,7 +168,7 @@ class ScheduleBatch:
                     seqlen = req.total_len
                     handle = req.kv.cache_handle
                     if (
-                        isinstance(handle, HybridRadixCacheHandle)
+                        isinstance(handle, UnifiedCacheHandle)
                         and handle.swa_lock_start < handle.cached_len
                     ):
                         evicted_cursor = handle.swa_lock_start
@@ -192,7 +208,7 @@ class ScheduleBatch:
         cache_manager.retire_window(req, pre_len, eviction_interval=eviction_interval)
 
     def prepare_sconv_checkpoints(self, cache_manager: CacheManager) -> SconvCheckpoints | None:
-        """Plan the convolution states that this forward resumes from and leaves for the cache."""
+        """Plan the recurrent states that this forward resumes from and leaves for the cache."""
         if cache_manager.hybrid_cache is None:
             return None
         pool = cache_manager.sconv_state_pool
@@ -209,18 +225,19 @@ class ScheduleBatch:
                         plan.decode_src.append(pool.request_slot(req.kv.req_pool_idx))
                         plan.decode_dst.append(slot)
             return plan
+        for req in self.reqs:
+            slot = cache_manager.take_state_restore(req)
+            if slot is not None:
+                plan.restore_src.append(slot)
+                plan.restore_dst.append(pool.request_slot(req.kv.req_pool_idx))
         end = 0
         for req in self.reqs:
-            if req.kv.sconv_restore_slot is not None:
-                plan.restore_src.append(req.kv.sconv_restore_slot)
-                plan.restore_dst.append(pool.request_slot(req.kv.req_pool_idx))
-                req.kv.sconv_restore_slot = None
             end += req.extend_len
             # A match leaves at least one token to prefill, so a checkpoint after the last token
             # of a prompt would miss its repetition.
             seqlen = align_down(min(req.device_len, req.input_len - 1), cache_manager.page_size)
-            # The states are the last inputs, which this forward must hold.
-            if seqlen - req.kv.kv_committed_len >= pool.kernel_size - 1:
+            new_tokens = seqlen - req.kv.kv_committed_len
+            if new_tokens >= pool.min_checkpoint_tokens and new_tokens % pool.checkpoint_grid == 0:
                 slot = cache_manager.track_state(req, seqlen)
                 if slot is not None:
                     plan.prefill_ends.append(end - (req.device_len - seqlen))

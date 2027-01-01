@@ -27,6 +27,7 @@ from loopsgl.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from loopsgl.layers.logits_processor import LogitsProcessor, _get_softcap_kernels
 from loopsgl.layers.quantization import QuantizationConfig
 from loopsgl.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from loopsgl.utils import add_prefix, nvtx_annotate, set_weight_attrs
@@ -290,8 +291,29 @@ class DoryLMHead(ParallelLMHead):
     def fill_derived_buffers(self) -> None:
         self._scale.copy_(self.logit_scale.float() / self._initializer_range)
 
-    def project(self, x: torch.Tensor) -> torch.Tensor:
-        return super().project(x).float().mul_(self._scale[: self.num_embeddings])
+
+class DoryLogitsProcessor(LogitsProcessor):
+    """Scale the FP32 logits of each token, where SGLang's logit_scale is one number."""
+
+    def _compute_lm_head(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: ParallelLMHead,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        assert isinstance(lm_head, DoryLMHead)
+        logits = super()._compute_lm_head(hidden_states, lm_head)
+        if out is not None and out.shape == logits.shape:
+            if logits.is_cuda and logits.dtype in (torch.float16, torch.bfloat16):
+                cast_to_float32_logits, _ = _get_softcap_kernels()
+                if cast_to_float32_logits is not None:
+                    logits = cast_to_float32_logits(logits, out)
+                else:
+                    logits = out.copy_(logits)
+            else:
+                logits = out.copy_(logits)
+        return logits.float().mul_(lm_head._scale)
 
 
 class DoryModel(BaseLoopedModel):
@@ -475,6 +497,7 @@ class DoryForCausalLM(BaseLoopedForCausalLM):
             quant_config=quant_config,
             prefix=add_prefix("lm_head", prefix),
         )
+        self.logits_processor = DoryLogitsProcessor(config)
 
     def map_weight_name(self, name: str) -> str | None:
         return cast(DoryModel, self.model).runtime_parameter_name(name)

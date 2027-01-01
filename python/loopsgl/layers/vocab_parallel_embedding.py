@@ -3,8 +3,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.3.post1/vllm/model_executor/layers/vocab_parallel_embedding.py
 # Kernels: VocabParallelEmbedding.forward keeps Loop-SGLang's masked lookup.
-# Global context: ParallelLMHead.forward selects the last row of each prefill request and projects
-# to logits, where SGLang's head raises and LogitsProcessor projects.
 # Removed features: LoRA-added vocabulary, replicated or presharded embeddings, data-parallel
 # attention groups, GGUF, packed quantized weights, output_dtype, the fused Triton lookup,
 # out-of-bounds probes and the CPU paths.
@@ -19,8 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
-from loopsgl.core import get_global_ctx
-from loopsgl.distributed import DistributedCommunicator, divide, tensor_model_parallel_all_reduce
+from loopsgl.distributed import divide, tensor_model_parallel_all_reduce
 from loopsgl.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -362,40 +359,12 @@ class ParallelLMHead(VocabParallelEmbedding):
             )
         else:
             self.register_parameter("bias", None)
-        self._comm = DistributedCommunicator()
 
     def tie_weights(self, embed_tokens: VocabParallelEmbedding) -> ParallelLMHead:
         """Tie the weights with word embeddings."""
         self.weight = embed_tokens.weight
         return self
 
-    @nvtx_annotate("LMHead")
-    def forward(self, input_: torch.Tensor) -> torch.Tensor:
-        """Project the last row of each prefill request, or every decode row, to logits."""
-        batch = get_global_ctx().batch
-        if batch.is_prefill:
-            indices = batch.attn_metadata.get_last_indices(batch.size)
-            input_ = input_[indices].contiguous()
-            del indices
-
-        return self.project(input_)
-
-    def gather_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        """Concatenate the ranks' vocabulary partitions of [rows, vocabulary] logits."""
-        if self.tp_size == 1:
-            return logits
-        input_shape = logits.shape
-        output_tensor = self._comm.all_gather(logits)
-        if input_shape[0] == 1:
-            return output_tensor.view(1, -1)
-        output_tensor = output_tensor.view((self.tp_size,) + input_shape)
-        output_tensor = output_tensor.permute(1, 0, 2).contiguous()
-        return output_tensor.reshape(input_shape[:1] + (self.tp_size * input_shape[1],))
-
-    def project(self, x: torch.Tensor) -> torch.Tensor:
-        """Project already selected rows to logits over the unpadded vocabulary."""
-        logits = self.gather_logits(F.linear(x, self.weight, self.bias))
-        if self.num_embeddings_padded != self.num_embeddings:
-            # Samplers and the fused greedy path require contiguous logits.
-            logits = logits[:, : self.num_embeddings].contiguous()
-        return logits
+    def forward(self, input_):
+        del input_
+        raise RuntimeError("LMHead's weights should be used in the sampler.")

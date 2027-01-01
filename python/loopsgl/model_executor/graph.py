@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import functools
 import gc
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List
+from itertools import product
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 
 import torch
 from tqdm import tqdm
 
 from loopsgl.core import ForwardBatch, Req, get_global_ctx
 from loopsgl.distributed import get_tp_info
+from loopsgl.layers.logits_processor import LogitsProcessorOutput
 from loopsgl.utils import init_logger
 
 if TYPE_CHECKING:
@@ -18,20 +21,51 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+@functools.cache
+def _get_small_field_copy() -> tuple[Any, Any]:
+    try:
+        from sglang.kernels.ops.memory.small_field_copy import (
+            cached_small_field_copy,
+            small_field_copy_available,
+        )
+
+        return cached_small_field_copy, small_field_copy_available
+    except ImportError:
+        return None, None
+
+
+def copy_fields(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
+    """Copy small graph inputs in one launch, as SGLang's _grouped_foreach_copy_."""
+    cached_small_field_copy, _ = _get_small_field_copy()
+    if cached_small_field_copy is None or not cached_small_field_copy(dsts, srcs):
+        torch._foreach_copy_(dsts, srcs)
+
+
 @dataclass
 class GraphCaptureBuffer:
+    req_pool_indices: torch.Tensor
     input_ids: torch.Tensor
     out_loc: torch.Tensor
     positions: torch.Tensor
     logits: torch.Tensor
+    loop_counts: torch.Tensor
+    max_request_loops: int | None
 
     @classmethod
-    def init(cls, bs: int, vocab_size: int, device: torch.device) -> GraphCaptureBuffer:
+    def init(
+        cls, bs: int, vocab_size: int, device: torch.device, max_request_loops: int | None = None
+    ) -> GraphCaptureBuffer:
+        _, small_field_copy_available = _get_small_field_copy()
+        if small_field_copy_available is not None:
+            small_field_copy_available()  # Builds the kernel before serving
         return GraphCaptureBuffer(
+            req_pool_indices=torch.zeros(bs, dtype=torch.int32, device=device),
             input_ids=torch.zeros(bs, dtype=torch.int32, device=device),
             out_loc=torch.zeros(bs, dtype=torch.int32, device=device),
             positions=torch.zeros(bs, dtype=torch.int32, device=device),
             logits=torch.empty(bs, vocab_size, dtype=torch.float32, device=device),
+            loop_counts=torch.ones(bs, dtype=torch.int32, device=device),
+            max_request_loops=max_request_loops,
         )
 
     def set_batch(self, batch: ForwardBatch) -> None:
@@ -39,12 +73,30 @@ class GraphCaptureBuffer:
         batch.input_ids = self.input_ids[_slice]
         batch.out_loc = self.out_loc[_slice]
         batch.positions = self.positions[_slice]
+        batch.next_token_logits_buffer = self.logits[_slice]
 
     def copy_from(self, batch: ForwardBatch) -> None:
         _slice = slice(batch.padded_size)
-        self.input_ids[_slice] = batch.input_ids
-        self.out_loc[_slice] = batch.out_loc
-        self.positions[_slice] = batch.positions
+        dsts = [
+            self.req_pool_indices[_slice],
+            self.input_ids[_slice],
+            self.out_loc[_slice],
+            self.positions[_slice],
+        ]
+        srcs = [batch.req_pool_indices, batch.input_ids, batch.out_loc, batch.positions]
+        if batch.loop_counts is not None:
+            dsts.append(self.loop_counts[_slice])
+            srcs.append(batch.loop_counts)
+        copy_fields(dsts, srcs)
+        if batch.loop_counts is None:
+            self.copy_loop_counts(batch)
+
+    def copy_loop_counts(self, batch: ForwardBatch) -> None:
+        _slice = slice(batch.padded_size)
+        if batch.loop_counts is not None:
+            self.loop_counts[_slice] = batch.loop_counts
+        elif self.max_request_loops is not None:
+            self.loop_counts[_slice] = self.max_request_loops
 
 
 def _determine_cuda_graph_bs(
@@ -87,8 +139,8 @@ class GraphRunner:
         cuda_graph_max_bs: int | None,
         free_memory: int,
         max_seq_len: int,
-        vocab_size: int,
         dummy_req: Req,
+        pool: tuple[int, int],
     ) -> None:
         cuda_graph_bs = _determine_cuda_graph_bs(
             cuda_graph_bs=cuda_graph_bs,
@@ -99,16 +151,19 @@ class GraphRunner:
         self.max_graph_bs = max(cuda_graph_bs) if cuda_graph_bs else 0
         self.graph_bs_list = sorted(cuda_graph_bs)
         self.dummy_req = dummy_req
+        self.pool = pool
         self.stream = stream
         self.device = device
         self.padding_req_pool_indices = torch.full(
             (self.max_graph_bs,), dummy_req.kv.req_pool_idx, dtype=torch.int32, device=device
         )
         self.padding_seq_lens = torch.ones(self.max_graph_bs, dtype=torch.int32, device=device)
-        self._capture_graphs(max_seq_len, vocab_size, model)
+        self._capture_graphs(max_seq_len, model)
 
-    def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel):
-        self.graph_map: Dict[int, torch.cuda.CUDAGraph] = {}
+    def _capture_graphs(self, max_seq_len: int, model: BaseLLMModel):
+        # The key is the batch size, and for models that take a loop count per request also the
+        # largest loop count of the batch.
+        self.graph_map: Dict[Tuple[int, int | None], torch.cuda.CUDAGraph] = {}
         if self.max_graph_bs == 0:
             return logger.info_rank0("CUDA graph is disabled.")
 
@@ -122,18 +177,22 @@ class GraphRunner:
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory before capturing CUDA graphs: {mem_GB(free_memory)}")
 
-        self.buffer = GraphCaptureBuffer.init(self.max_graph_bs, vocab_size, self.device)
+        max_loops = model.max_request_loops
+        self.buffer = GraphCaptureBuffer.init(
+            self.max_graph_bs, model.logits_processor.vocab_size, self.device, max_loops
+        )
+        loop_variants = [None] if max_loops is None else range(max_loops, 0, -1)
 
         pbar = tqdm(
-            sorted(self.graph_bs_list, reverse=True),
+            list(product(loop_variants, sorted(self.graph_bs_list, reverse=True))),
             desc="Preparing for capturing CUDA graphs...",
             unit="batch",
             disable=not get_tp_info().is_primary(),  # disable for non-primary ranks
         )
-        pool = None
-        for bs in pbar:
+        for num_loops, bs in pbar:
             free_memory = get_free_memory(self.device)
-            pbar.desc = f"Capturing graphs: bs = {bs:<3} | avail_mem = {mem_GB(free_memory)}"
+            loops = "" if num_loops is None else f"loops = {num_loops} | "
+            pbar.desc = f"Capturing graphs: bs = {bs:<3} | {loops}avail_mem = {mem_GB(free_memory)}"
             pbar.refresh()
             graph = torch.cuda.CUDAGraph()
             batch = ForwardBatch(
@@ -144,31 +203,43 @@ class GraphRunner:
                 extend_lens=self.padding_seq_lens[:bs],
                 seq_lens_cpu=(1,) * bs,
                 extend_lens_cpu=(1,) * bs,
+                loop_counts=None if num_loops is None else self.buffer.loop_counts[:bs],
+                loop_counts_cpu=None if num_loops is None else (num_loops,) * bs,
             )
             self.buffer.set_batch(batch)
             self.attn_backend.prepare_for_capture(batch)
+            # Only the graph reads these rows from its input buffer.
+            batch.req_pool_indices = self.buffer.req_pool_indices[:bs]
+            batch.req_pool_indices.copy_(self.padding_req_pool_indices[:bs])
             with get_global_ctx().forward_batch(batch):
-                self.buffer.logits[:bs] = model.forward()
-                with torch.cuda.graph(graph, pool=pool, stream=self.stream):
-                    self.buffer.logits[:bs] = model.forward()
-            if pool is None:
-                pool = graph.pool()  # reuse cuda graph handle to reduce memory
-            self.graph_map[bs] = graph
+                self._run_once(model, batch)
+                with torch.cuda.graph(graph, pool=self.pool, stream=self.stream):
+                    self._run_once(model, batch)
+            self.graph_map[bs, num_loops] = graph
 
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 
+    def _run_once(self, model: BaseLLMModel, batch: ForwardBatch) -> None:
+        self.attn_backend.init_forward_metadata_in_graph(batch)
+        logits = model.forward().next_token_logits
+        assert logits is batch.next_token_logits_buffer, "The logits must be in the graph's buffer"
+
     def can_use_cuda_graph(self, batch: ForwardBatch) -> bool:
         return batch.is_decode and batch.size <= self.max_graph_bs
 
-    def replay(self, batch: ForwardBatch) -> torch.Tensor:
+    def graph_key(self, batch: ForwardBatch) -> Tuple[int, int | None]:
+        num_loops = batch.num_loops
+        return batch.padded_size, self.buffer.max_request_loops if num_loops is None else num_loops
+
+    def replay(self, batch: ForwardBatch) -> LogitsProcessorOutput:
         assert self.can_use_cuda_graph(batch)
         self.buffer.copy_from(batch)
-        g = self.graph_map[batch.padded_size]
+        g = self.graph_map[self.graph_key(batch)]
         self.attn_backend.prepare_for_replay(batch)
         batch.record_metadata_ready()
         g.replay()
-        return self.buffer.logits[: batch.size]
+        return LogitsProcessorOutput(next_token_logits=self.buffer.logits[: batch.size])
 
     def pad_batch(self, batch: ForwardBatch) -> None:
         padded_size = (  # choose the first available batch size
@@ -185,6 +256,9 @@ class GraphRunner:
             batch.extend_lens = torch.cat([batch.extend_lens, self.padding_seq_lens[:padding]])
             batch.seq_lens_cpu += (1,) * padding
             batch.extend_lens_cpu += (1,) * padding
+            if batch.loop_counts is not None:
+                batch.loop_counts = torch.cat([batch.loop_counts, self.padding_seq_lens[:padding]])
+                batch.loop_counts_cpu += (1,) * padding
 
     # NOTE: This must be called before freeing NCCL resources to prevent program hang
     def destroy_cuda_graphs(self) -> None:
