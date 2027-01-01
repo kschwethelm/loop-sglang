@@ -110,6 +110,7 @@ for repeat in $(seq 0 $((REPEATS - 1))); do
                 fi
                 port="${SERVER_PORT:-$(uv run --frozen --project "$REPO_ROOT" python -c 'from loopsgl.utils import get_free_port; print(get_free_port())')}"
                 args+=(
+                    --admission-policy greedy
                     --model-path "$MODEL_ID"
                     "${MODEL_ARGS[@]}"
                     --host 127.0.0.1 --port "$port"

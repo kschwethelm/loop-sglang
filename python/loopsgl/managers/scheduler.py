@@ -78,6 +78,12 @@ class Scheduler(BaseScheduler):
     def get_next_batch_to_run(self) -> ForwardInput | None:
         retracted = []
         if self.retraction_mode != "none":
+            if (
+                self.cache_manager.swa_allocator is not None
+                and self.pending_result is None
+                and not self.cache_manager.check_decode_mem(self.decode_manager.running_reqs)
+            ):
+                self.cache_manager.evict_parked_prefill_swa(self.prefill_manager.pending_list)
             old_available = self.cache_manager.available_size
             retracted = self.decode_manager.retract_decode(
                 self.cache_manager,
@@ -93,17 +99,19 @@ class Scheduler(BaseScheduler):
                     self.prefill_manager.add_retracted_req(req)
             self.num_retracted_reqs += len(retracted)
             if retracted:
+                old_ratio, new_token_ratio = self.update_new_token_ratio_after_retract()
                 logger.warning_rank0(
                     "KV cache pool is full. Retract requests. "
                     f"#retracted_reqs: {len(retracted)}, "
-                    f"#new_tokens_gained: {self.cache_manager.available_size - old_available}"
+                    f"#new_tokens_gained: {self.cache_manager.available_size - old_available}, "
+                    f"#new_token_ratio: {old_ratio:.4f} -> {new_token_ratio:.4f}"
                 )
 
         chunked_prefill = any(req.kv.holds_kv for req in self.prefill_manager.pending_list)
         if not retracted and not chunked_prefill and self.retraction_manager.runnable:
             # CPU restores write KV and token rows that an outstanding forward may still use.
             self.stream.wait_stream(self.model_runner.stream)
-            self.retraction_manager.resume_retracted_reqs()
+            self.retraction_manager.resume_retracted_reqs(new_token_ratio=self.new_token_ratio)
 
         # Protect actual next-step allocations while admitting prefills.
         reserved_size = (
@@ -118,10 +126,19 @@ class Scheduler(BaseScheduler):
                 self.prefill_budget,
                 reserved_size=reserved_size,
                 allow_new_requests=not self.retraction_manager.runnable,
+                # A pending result is a forward that may still run; normal scheduling
+                # processes each result before the next schedule.
+                forward_in_flight=self.pending_result is not None,
+                new_token_ratio=self.new_token_ratio,
             )
             if not retracted
             else None
-        ) or self.decode_manager.schedule_next_batch(self.model_runner.sampler)
+        )
+        if batch is None:
+            batch = self.decode_manager.schedule_next_batch(self.model_runner.sampler)
+            if batch is not None and not retracted:
+                # As SGLang's update_running_batch: a decode step that needs no retraction.
+                self.new_token_ratio_tracker.decay_step()
         if batch is None:
             return None
         forward_input = self._prepare_batch(batch)
@@ -143,6 +160,7 @@ class Scheduler(BaseScheduler):
             forward_input.sample_args.temperatures,
             forward_input.sample_args.top_k,
             forward_input.sample_args.top_p,
+            forward_input.sample_args.sampling_seeds,
         ):
             if tensor is not None:
                 tensor.record_stream(self.model_runner.stream)

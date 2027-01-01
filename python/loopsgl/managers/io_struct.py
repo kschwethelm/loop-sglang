@@ -31,13 +31,14 @@ class GenerateReqInput:
     """Frontend generation input prepared locally before scheduler dispatch."""
 
     uid: int
-    text: str | list[dict[str, str]] | None
     sampling_params: SamplingParams
+    text: str | None = None
     input_ids: list[int] | None = None
-    chat_template_kwargs: dict[str, Any] | None = None
     return_logprob: bool = False
     logprob_start_len: int = -1
     top_logprobs_num: int = 0
+    # Require reasoning for the request (hybrid reasoning model only)
+    require_reasoning: bool = False
 
 
 @dataclass
@@ -50,6 +51,9 @@ class TokenizedGenerateReqInput(BaseReq):
     return_logprob: bool = False
     logprob_start_len: int = -1
     top_logprobs_num: int = 0
+    # Internal: drawn by the tokenizer manager; see Req.filler_seed.
+    filler_seed: int | None = None
+    require_reasoning: bool = False
 
 
 @dataclass
@@ -107,6 +111,17 @@ class SchedulerControlOutput(BaseReq):
     error: str | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class RequestOutputStats:
+    """A request's output values that change only at a few points. Sent on its
+    first output, its first after each retraction, and its finished row, except when
+    it is aborted: the frontend has dropped the request by then."""
+
+    cached_tokens: int = 0
+    cached_tokens_details: dict[str, int] | None = None
+    retraction_count: int = 0
+
+
 @dataclass(kw_only=True)
 class LogprobOutput:
     """Carry compact per-request score updates independently of displayed text."""
@@ -135,6 +150,8 @@ class TokenIDOutput(BaseReq):
     loop_steps: int | None = None  # core steps used to produce next_token
     completion_tokens: int | None = None
     finish_reason: dict[str, Any] | None = None
+    reasoning_tokens: int | None = None
+    request_stats: RequestOutputStats | None = None
 
 
 @dataclass(kw_only=True)
@@ -167,6 +184,8 @@ class StrOutput(BaseReq):
     incremental_loop_steps: List[int] | None = None  # one count per emitted character
     completion_tokens: int = 0
     finish_reason: dict[str, Any] | None = None
+    reasoning_tokens: int = 0
+    request_stats: RequestOutputStats | None = None
 
 
 @dataclass(kw_only=True)

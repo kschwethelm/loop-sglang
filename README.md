@@ -189,7 +189,6 @@ uv run --extra eval python -m loopsgl.evaluation run --model loopsgl \
 
 ## 📚 Learn More
 
-- **[Detailed Features](./docs/features.md)**: Explore all available features and command-line arguments.
 - **[System Architecture](./docs/structures.md)**: Dive deep into the design and data flow of Mini-SGLang.
 
 ## Citation

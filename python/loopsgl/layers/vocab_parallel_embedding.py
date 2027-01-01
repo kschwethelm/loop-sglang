@@ -278,9 +278,9 @@ class VocabParallelEmbedding(torch.nn.Module):
         start_idx = self.shard_indices.org_vocab_start_index
         shard_size = self.shard_indices.org_vocab_end_index - start_idx
 
-        assert (
-            loaded_weight.shape[output_dim] == self.org_vocab_size
-        ), f"{self.org_vocab_size=} {loaded_weight.shape[output_dim]=}"
+        assert loaded_weight.shape[output_dim] == self.org_vocab_size, (
+            f"{self.org_vocab_size=} {loaded_weight.shape[output_dim]=}"
+        )
 
         # Copy the data.
         loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)

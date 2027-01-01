@@ -52,7 +52,7 @@ for variant in ${VARIANTS:-sync async lookahead cpp-immediate cpp-lookahead}; do
         --trace-fork-before-exec=true \
         --output="$rep" \
         uv run --frozen --project "$REPO_ROOT" python -m loopsgl.benchmark.offline_throughput \
-        --scheduler cdb --refill --model-path "$MODEL_ID" \
+        --admission-policy greedy --scheduler cdb --refill --model-path "$MODEL_ID" \
         --dataset-name custom --dataset-path "$WORKLOAD" \
         --custom-input-format token-ids --no-shuffle --replay-exits \
         --exit-threshold "$THRESHOLD" --loop-steps 4 --loop-cache-policy "$CACHE_POLICY" \

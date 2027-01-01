@@ -96,6 +96,7 @@ run_accuracy_eval() {
     model_args+=",dtype=$DTYPE,attention_backend=$ATTENTION_BACKEND,page_size=$page_size,max_model_len=$MAX_MODEL_LEN"
     model_args+=",max_running_req=$MAX_RUNNING_REQUESTS,min_free_slots_delay=$MIN_FREE_SLOTS_DELAY"
     model_args+=",max_prefill_tokens=$MAX_PREFILL_TOKENS,chunked_prefill_size=$CHUNKED_PREFILL_SIZE"
+    model_args+=",admission_policy=greedy"
     model_args+=",memory_ratio=$MEMORY_RATIO,watermark=$WATERMARK,retraction_mode=$RETRACTION_MODE"
     model_args+=",disable_radix_cache=$DISABLE_RADIX_CACHE,max_gen_toks=$MAX_GEN_TOKS"
     if [[ "$MODEL" == ouro-thinking ]]; then

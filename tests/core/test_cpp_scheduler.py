@@ -159,6 +159,7 @@ def test_cpp_scheduler_outputs(
         loop_cache_policy=loop_cache_policy,
         retraction_mode=retraction_mode,
         max_total_tokens=512 if retraction_mode == "none" else 64,
+        admission_policy="greedy" if retraction_mode == "offload" else "new_token_ratio",
     )
 
     assert (num_retractions > 0) == (retraction_mode == "offload")
@@ -184,3 +185,23 @@ def test_cpp_scheduler_outputs(
     assert num_early_ends > 0
     # Rounding may also change a close exit decision, but hardly in several requests.
     assert num_other_exits <= 1
+
+
+def test_cpp_scheduler_supports_seeded_sampling() -> None:
+    """Seeded non-greedy requests fall back to Python; greedy seeded requests stay in C++."""
+    from types import SimpleNamespace
+
+    from loopsgl.core import SamplingParams
+    from loopsgl.managers.cpp_cdb_scheduler import CppCDBScheduler
+
+    def make_req(params: SamplingParams, *, return_logprob: bool = False) -> Any:
+        return SimpleNamespace(sampling_params=params, return_logprob=return_logprob)
+
+    assert CppCDBScheduler._supports(make_req(SamplingParams(temperature=0.8)))
+    assert CppCDBScheduler._supports(make_req(SamplingParams(temperature=0.0, sampling_seed=42)))
+    assert CppCDBScheduler._supports(
+        make_req(SamplingParams(temperature=0.8, top_k=1, sampling_seed=42))
+    )
+    assert not CppCDBScheduler._supports(
+        make_req(SamplingParams(temperature=0.8, sampling_seed=42))
+    )

@@ -77,6 +77,7 @@ class DecodeStatus:
     loop_steps: List[int] | None = None
     pending_loop_steps: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
 
     def update_loop_steps(self, text: str, current_loop_steps: int | None = None) -> None:
         """Retain character attribution across buffered decoding and final text cleanup."""
@@ -150,6 +151,8 @@ class DetokenizerManager:
                 if msg.completion_tokens < s.completion_tokens:
                     raise ValueError("Generated-token counts must be nondecreasing.")
                 s.completion_tokens = msg.completion_tokens
+            if msg.reasoning_tokens is not None:
+                s.reasoning_tokens = msg.reasoning_tokens
             if not msg.skip_token:
                 s.decoded_ids.append(msg.next_token)
                 if msg.loop_steps is not None:
@@ -224,6 +227,8 @@ class DetokenizerManager:
                     incremental_loop_steps=incremental_loop_steps,
                     completion_tokens=s.completion_tokens,
                     finish_reason=msg.finish_reason,
+                    reasoning_tokens=s.reasoning_tokens,
+                    request_stats=msg.request_stats,
                 )
             )
             if isinstance(msg, TokenIDOutputWithDepth):

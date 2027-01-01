@@ -316,6 +316,14 @@ class DoryModel(BaseLoopedModel):
             "coda": range(coda_start, len(types)),
         }
         # Only attention layers own KV cache slots.
+        attention_windows = {
+            phase: [
+                config.sliding_window_size if types[i] == "sliding_attention" else -1
+                for i in stages[stage]
+                if types[i] != "mlp"
+            ]
+            for phase, stage in (("prelude", "prelude"), ("core", "layers"), ("coda", "coda"))
+        }
         num_attention = {
             name: sum(types[i] != "mlp" for i in indices) for name, indices in stages.items()
         }
@@ -327,6 +335,7 @@ class DoryModel(BaseLoopedModel):
             num_coda_layers=num_attention["coda"],
             exit_threshold=config.loop_params.exit_threshold,
         )
+        self._attention_windows = attention_windows
         threshold = self.loop_params.exit_threshold
         if threshold is not None and (not math.isfinite(threshold) or threshold < 0):
             raise ValueError("Dory exit_threshold must be finite and nonnegative")
@@ -393,6 +402,9 @@ class DoryModel(BaseLoopedModel):
             else:
                 x = cast(DoryMLPLayer, layer).forward(x)
         return x
+
+    def attention_sliding_window_sizes(self) -> dict[str, list[int]]:
+        return {phase: list(windows) for phase, windows in self._attention_windows.items()}
 
     def cdb_state_spec(self) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
         """Describe shapes and dtypes of per-token states retained between CDB execution stages."""

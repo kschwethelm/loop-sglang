@@ -102,9 +102,9 @@ class CDBModelRunner(ModelRunner):
         with profile_range("cdb.compute.prefill"):
             if not args.needs_logprobs_or_trace:
                 logits = self._forward_logits(batch)
-                return self.token_readback(self._sample_logits(logits[: batch.size], args))
+                return self.token_readback(self._sample_logits(logits[: batch.size], args, batch))
             logits, scores = self._forward_with_logprobs(batch, args)
-            tokens = self._sample_with_trace(logits[: batch.size], args)
+            tokens = self._sample_with_trace(logits[: batch.size], args, batch)
             scores = self.sampler.compute_logprobs(logits[: batch.size], tokens, args, scores)
             return self.token_readback(tokens, scores)
 
@@ -206,7 +206,7 @@ class CDBModelRunner(ModelRunner):
     ) -> torch.Tensor:
         logits = self._forward_phase("coda", batch, slots)
         assert logits is not None
-        return self._sample_logits(logits[: batch.size], args)
+        return self._sample_logits(logits[: batch.size], args, batch)
 
     def forward_coda_with_logprobs(
         self, batch: ForwardBatch, slots: torch.Tensor, args: BatchSamplingArgs
@@ -214,7 +214,7 @@ class CDBModelRunner(ModelRunner):
         logits = self._forward_phase("coda", batch, slots)
         assert logits is not None
         logits = logits[: batch.size]
-        tokens = self._sample_with_trace(logits, args)
+        tokens = self._sample_with_trace(logits, args, batch)
         return tokens, self.sampler.compute_logprobs(logits, tokens, args)
 
     def supports_fused_boundary(self) -> bool:

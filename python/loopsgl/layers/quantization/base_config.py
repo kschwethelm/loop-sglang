@@ -83,7 +83,6 @@ class LinearMethodBase(QuantizeMethodBase):
 
 
 class FusedMoEMethodBase(QuantizeMethodBase):
-
     def create_weights(
         self,
         layer: torch.nn.Module,

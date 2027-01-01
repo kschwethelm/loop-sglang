@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from dataclasses import dataclass, fields
+from functools import cached_property
 from typing import Any, List, Tuple
 
 from loopsgl.core import LoopParams
@@ -11,7 +13,11 @@ from loopsgl.distributed import DistributedInfo
 from loopsgl.managers.scheduler_components.config import CDBConfig, SchedulerConfig
 from loopsgl.models.config import get_and_verify_dtype
 from loopsgl.utils import init_logger
-from loopsgl.utils.hf_transformers import get_config, parse_model_override_args
+from loopsgl.utils.hf_transformers import (
+    get_config,
+    get_generation_config,
+    parse_model_override_args,
+)
 
 
 @dataclass(frozen=True)
@@ -20,13 +26,66 @@ class ServerArgs(SchedulerConfig):
     server_port: int = 1919
     silent_output: bool = False
     default_chat_template_kwargs: dict[str, Any] | None = None
+    tool_call_parser: str | None = None
+    trust_request_chat_template: bool = False
+    allow_auto_truncate: bool = False
+    stream_response_default_include_usage: bool = False
+    enable_cache_report: bool = False
+    sampling_defaults: str = "model"
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.sampling_defaults not in ("openai", "model"):
+            raise ValueError("--sampling-defaults must be 'openai' or 'model'")
         if self.default_chat_template_kwargs is not None and not isinstance(
             self.default_chat_template_kwargs, dict
         ):
             raise ValueError("--default-chat-template-kwargs must decode to a JSON object")
+
+    @cached_property
+    def hf_generation_config(self):
+        return get_generation_config(self.model_path)
+
+    # Adapted from SGLang main (commit 833eee7): python/sglang/srt/configs/model_config.py.
+    # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
+    # Global context: a method of ServerArgs, where SGLang's ModelConfig holds
+    # sampling_defaults and the generation config.
+    # Added: top_k 0, which Transformers reads as no top-k filtering, becomes -1.
+    def get_default_sampling_params(self) -> dict[str, Any]:
+        """
+        Get default sampling parameters from the model's generation config.
+
+        This method returns non-default sampling parameters from the model's
+        generation_config.json when sampling_defaults is set to "model".
+
+        Returns:
+            A dictionary containing the non-default sampling parameters.
+        """
+        if self.sampling_defaults != "model":
+            return {}
+
+        if self.hf_generation_config is None:
+            return {}
+
+        config = self.hf_generation_config.to_dict()
+
+        available_params = [
+            "repetition_penalty",
+            "temperature",
+            "top_k",
+            "top_p",
+            "min_p",
+        ]
+
+        default_sampling_params = {
+            p: config.get(p) for p in available_params if config.get(p) is not None
+        }
+
+        # Added: SGLang's sampling parameters reject top_k 0; loopsgl's take -1 for no limit.
+        if default_sampling_params.get("top_k") == 0:
+            default_sampling_params["top_k"] = -1
+
+        return default_sampling_params
 
     @staticmethod
     def add_cli_args(parser: argparse.ArgumentParser) -> None:
@@ -37,6 +96,26 @@ class ServerArgs(SchedulerConfig):
     def from_cli_args(cls, args: argparse.Namespace) -> ServerArgs:
         """Resolve server and engine options from a parsed namespace."""
         return _from_cli_args(args)[0]
+
+
+def _reasoning_parser_choices() -> List[str]:
+    # Importing the registry here would load the parsers in every process that parses
+    # arguments; a plugin that registered a parser has already imported it.
+    module = sys.modules.get("loopsgl.parser.reasoning_parser")
+    if module is not None:
+        return list(module.ReasoningParser.DetectorMap)
+    from loopsgl.parser.reasoning_parser_names import REASONING_PARSER_NAMES
+
+    return list(REASONING_PARSER_NAMES)
+
+
+def _tool_call_parser_choices() -> List[str]:
+    module = sys.modules.get("loopsgl.function_call.function_call_parser")
+    if module is not None:
+        return list(module.FunctionCallParser.ToolCallParserEnum)
+    from loopsgl.function_call.parser_names import TOOL_CALL_PARSER_NAMES
+
+    return list(TOOL_CALL_PARSER_NAMES)
 
 
 def _add_cli_args(parser: argparse.ArgumentParser) -> None:
@@ -64,6 +143,69 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         default=ServerArgs.default_chat_template_kwargs,
         help="Default chat template kwargs as a JSON object (e.g. enable_thinking). "
         "Per-request chat_template_kwargs takes precedence.",
+    )
+
+    parser.add_argument(
+        "--trust-request-chat-template",
+        action="store_true",
+        default=ServerArgs.trust_request_chat_template,
+        help="Allow a request to override the server chat template via its chat_template_kwargs. "
+        "Off by default for safety.",
+    )
+
+    parser.add_argument(
+        "--allow-auto-truncate",
+        action="store_true",
+        default=ServerArgs.allow_auto_truncate,
+        help="Allow automatically truncating requests that exceed the maximum input length "
+        "instead of returning an error.",
+    )
+
+    reasoning_parser_choices = _reasoning_parser_choices()
+    parser.add_argument(
+        "--reasoning-parser",
+        type=str,
+        choices=reasoning_parser_choices,
+        default=ServerArgs.reasoning_parser,
+        help=f"Specify the parser for reasoning models. "
+        f"Options include: {reasoning_parser_choices}.",
+    )
+
+    tool_call_parser_choices = _tool_call_parser_choices()
+    parser.add_argument(
+        "--tool-call-parser",
+        type=str,
+        choices=tool_call_parser_choices,
+        default=ServerArgs.tool_call_parser,
+        help=f"Specify the parser for handling tool-call interactions. "
+        f"Options include: {tool_call_parser_choices}.",
+    )
+
+    parser.add_argument(
+        "--sampling-defaults",
+        type=str,
+        choices=["openai", "model"],
+        default=ServerArgs.sampling_defaults,
+        help="Where to get default sampling parameters. "
+        "'openai' uses SGLang/OpenAI defaults (temperature=1.0, top_p=1.0, etc.). "
+        "'model' uses the model's generation_config.json to get the recommended "
+        "sampling parameters if available. Default is 'model'.",
+    )
+
+    parser.add_argument(
+        "--stream-response-default-include-usage",
+        action="store_true",
+        default=ServerArgs.stream_response_default_include_usage,
+        help="Include usage in every streaming response "
+        "(even when stream_options is not specified).",
+    )
+
+    parser.add_argument(
+        "--enable-cache-report",
+        action="store_true",
+        default=ServerArgs.enable_cache_report,
+        help="Return number of cached tokens in usage.prompt_tokens_details "
+        "for each openai request.",
     )
 
     # --- Looped model specific arguments ---
@@ -127,8 +269,8 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         help="Schedule loop steps on a C++ thread. By default, it applies each exit before the next "
         "step; 'lookahead' keeps lookahead exits. Requires one GPU, FlashAttention, refill, an "
         "exit threshold, and CUDA graphs up to --max-running-requests. Batches requesting "
-        "log-probabilities or forced decoding fall back to the Python scheduler with the same "
-        "exit policy.",
+        "log-probabilities, forced decoding, or seeded sampling fall back to the Python scheduler "
+        "with the same exit policy.",
     )
 
     parser.add_argument(
@@ -184,6 +326,25 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=ServerArgs.watermark,
         help="Fraction of physical KV cache capacity to keep available when admitting new requests.",
+    )
+
+    parser.add_argument(
+        "--admission-policy",
+        choices=["new_token_ratio", "greedy"],
+        default=ServerArgs.admission_policy,
+        help="How prefill admission charges future decode tokens. 'new_token_ratio', as in "
+        "SGLang, reserves the remaining max_new_tokens of every request, scaled by a ratio "
+        "that decays while decoding runs without retraction (1.0 for ignore_eos requests). "
+        "'greedy' reserves only the prompt and the next decode step.",
+    )
+
+    parser.add_argument(
+        "--schedule-conservativeness",
+        type=float,
+        default=ServerArgs.schedule_conservativeness,
+        help="How conservative the schedule policy is. A larger value means more conservative "
+        "scheduling. Use a larger value if you see requests being retracted frequently. "
+        "Scales the initial new-token ratio of --admission-policy new_token_ratio.",
     )
 
     parser.add_argument(
@@ -350,6 +511,22 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         default=ServerArgs.disable_radix_cache,
         help="Disable prefix caching.",
+    )
+
+    parser.add_argument(
+        "--swa-full-tokens-ratio",
+        type=float,
+        default=ServerArgs.swa_full_tokens_ratio,
+        help="The ratio of SWA layer KV tokens / full layer KV tokens, regardless of the number "
+        "of swa:full layers. It should be between 0 and 1. E.g. 0.5 means if each swa layer has "
+        "50 tokens, then each full layer has 100 tokens.",
+    )
+
+    parser.add_argument(
+        "--disable-hybrid-swa-memory",
+        action="store_true",
+        default=ServerArgs.disable_hybrid_swa_memory,
+        help="Disable the hybrid SWA memory pool.",
     )
 
     parser.add_argument(

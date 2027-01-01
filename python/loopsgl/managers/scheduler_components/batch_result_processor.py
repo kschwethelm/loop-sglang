@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, List
 
 from loopsgl.managers.io_struct import (
     LogprobOutput,
+    RequestOutputStats,
     ScoredTokenIDOutput,
     TokenIDOutput,
     TokenIDOutputWithDepth,
@@ -44,6 +45,8 @@ class SchedulerBatchResultProcessor:
     prefix_insert_limit: Callable[[Req], int | None]
     loop_steps: int
     prefill_loop_steps: int
+    # Token IDs that end the reasoning, from the reasoning parser; None counts no reasoning.
+    think_end_ids: List[int] | None = None
 
     def process_batch_result(
         self,
@@ -68,12 +71,18 @@ class SchedulerBatchResultProcessor:
                     continue
                 next_token = next_tokens[i]
                 req.append_host(next_token)
+                self._maybe_update_reasoning_tokens(req, next_token)
                 # Overlap can advance device_len before its token reaches the host.
                 finished = req.num_generated_tokens >= req.sampling_params.max_new_tokens
                 params = req.sampling_params
-                matched_eos = not params.ignore_eos and next_token in self.eos_token_ids
+                # A prefill-only request (max_new_tokens=0) finishes on length with no output,
+                # as SGLang caps the finished length at max_new_tokens.
+                prefill_only = params.max_new_tokens == 0
+                matched_eos = (
+                    not prefill_only and not params.ignore_eos and next_token in self.eos_token_ids
+                )
                 stop_text = None
-                if params.stop:
+                if params.stop and not prefill_only:
                     if req.stop_checker is None:
                         req.stop_checker = StopChecker(self.tokenizer, params)
                     if not matched_eos:
@@ -85,15 +94,24 @@ class SchedulerBatchResultProcessor:
                 elif stop_text is not None:
                     finish_reason = {"type": "stop", "matched": req.stop_checker.matched_stop}
                 elif finished:
-                    finish_reason = {"type": "length", "length": req.num_generated_tokens}
+                    finish_reason = {"type": "length", "length": params.max_new_tokens}
+                if finished:
+                    req.finished_reason = (
+                        "eos" if matched_eos else "stop" if stop_text is not None else "length"
+                    )
+                completion_tokens = min(req.num_generated_tokens, params.max_new_tokens)
                 reply.append(
                     TokenIDOutput(
                         uid=req.uid,
                         next_token=next_token,
                         finished=finished,
-                        completion_tokens=req.num_generated_tokens,
+                        completion_tokens=completion_tokens,
                         finish_reason=finish_reason,
-                        skip_token=matched_eos and not params.no_stop_trim,
+                        reasoning_tokens=min(req.reasoning_tokens, completion_tokens),
+                        request_stats=(
+                            self.build_request_stats(req) if req.take_request_stats_due() else None
+                        ),
+                        skip_token=prefill_only or (matched_eos and not params.no_stop_trim),
                         stop_text=stop_text,
                         skip_special_tokens=params.skip_special_tokens,
                         loop_steps=(
@@ -121,9 +139,6 @@ class SchedulerBatchResultProcessor:
                         **vars(reply[-1]), decode_loop_steps=decode_depth
                     )
                 if finished:
-                    req.finished_reason = (
-                        "eos" if matched_eos else "stop" if stop_text is not None else "length"
-                    )
                     self.decode_manager.remove_req(req)
                     self.free_req_resources(req)
                 elif batch.is_prefill:  # for prefill, non-chunk req, cache the prefix
@@ -132,6 +147,21 @@ class SchedulerBatchResultProcessor:
                     )
 
         return reply
+
+    def _maybe_update_reasoning_tokens(self, req: Req, next_token_id: int | List[int]) -> None:
+        if req.require_reasoning and self.think_end_ids:
+            req.update_reasoning_tokens(next_token_id, self.think_end_ids)
+
+    @staticmethod
+    def build_request_stats(req: Req) -> RequestOutputStats:
+        return RequestOutputStats(
+            cached_tokens=req.cached_tokens,
+            # Global context: the prefix cache holds device memory only.
+            cached_tokens_details=(
+                {"device": req.cached_tokens, "host": 0} if req.cached_tokens > 0 else None
+            ),
+            retraction_count=req.retraction_count,
+        )
 
     def _logprob_fields(
         self, data: ForwardInput, output: ForwardOutput, row: int, token: int, count: int

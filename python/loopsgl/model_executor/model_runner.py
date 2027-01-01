@@ -9,7 +9,7 @@ from loopsgl.attention import create_attention_backend
 from loopsgl.attention.selector import select_attention_backend
 from loopsgl.core import Context, ForwardBatch, Req, SamplingParams, set_global_ctx
 from loopsgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
-from loopsgl.kvcache import create_kvcache_pool
+from loopsgl.kvcache import create_kvcache_pool, create_token_to_kv_pool_allocator
 from loopsgl.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from loopsgl.model_loader import get_model
 from loopsgl.models.looped.base import BaseLoopedModel
@@ -71,6 +71,7 @@ class ModelRunner:
             )
         if config.model_config.is_moe:
             self.ctx.moe_backend = self.moe_backend = create_moe_backend(config.moe_backend)
+        self._init_hybrid_swa(config)
         self._init_runtime_buffers(config, init_free_memory)
         self.prefill_graph_runner = PrefillGraphRunner(
             model=self.model,
@@ -84,7 +85,13 @@ class ModelRunner:
         self.num_pages = self._determine_num_pages(init_free_memory, config)
         num_tokens = self.num_pages * config.page_size
         pool_kwargs: dict[str, Any] = {}
-        if config.loop_cache_policy == "last_exited":
+        if self.is_hybrid_swa:
+            pool_kwargs = {
+                "swa_attention_layer_ids": self.swa_attention_layer_ids,
+                "full_attention_layer_ids": self.full_attention_layer_ids,
+                "num_swa_pages": self.num_swa_pages + 1,  # +1 for reserved padding page 0
+            }
+        elif config.loop_cache_policy == "last_exited":
             assert isinstance(self.model.model, BaseLoopedModel)
             pool_kwargs = {
                 "core_start": self.model.model.num_prelude_layers,
@@ -99,6 +106,9 @@ class ModelRunner:
             device=self.device,
             dtype=self.dtype,
             **pool_kwargs,
+        )
+        self.token_to_kv_pool_allocator = create_token_to_kv_pool_allocator(
+            num_tokens, config.page_size, self.device, self.kv_cache
         )
 
         # ======================= Page table initialization ========================
@@ -143,6 +153,38 @@ class ModelRunner:
             vocab_size=config.model_config.vocab_size,
             dummy_req=self.dummy_req,
         )
+
+    def _init_hybrid_swa(self, config: EngineConfig) -> None:
+        """Split KV cache layers into full and sliding-window pools, as SGLang's ModelConfig does."""
+        self.sliding_window_size = config.model_config.sliding_window_size
+        self.is_hybrid_swa = False
+        self.swa_attention_layer_ids: list[int] = []
+        self.full_attention_layer_ids: list[int] = []
+        self.num_swa_pages = 0
+        model = self.model.model
+        if (
+            config.disable_hybrid_swa_memory
+            or self.sliding_window_size < 0
+            or not isinstance(model, BaseLoopedModel)
+        ):
+            return
+        if reason := config.hybrid_swa_unsupported_reason():
+            logger.info_rank0(f"Disable hybrid SWA memory: it does not support {reason}.")
+            return
+        swa_ids, full_ids = model.get_hybrid_layer_ids()
+        if not swa_ids or not full_ids:
+            return
+        capability = torch.cuda.get_device_capability(self.device)
+        backends = config.attention_backend.split(",")
+        if "trtllm" in backends or ("fa" in backends and capability[0] >= 10):
+            # The TRT-LLM and FA4 paths have no translated SWA page tables yet.
+            logger.info_rank0(
+                "Disable hybrid SWA memory: it supports the FA3 and FlashInfer attention "
+                f"backends, not {config.attention_backend} on SM{capability[0]}{capability[1]}."
+            )
+            return
+        self.is_hybrid_swa = True
+        self.swa_attention_layer_ids, self.full_attention_layer_ids = swa_ids, full_ids
 
     def _init_runtime_buffers(self, config: EngineConfig, free_memory: int) -> None:
         """Allocate model execution state before computing the KV memory budget."""
@@ -189,6 +231,16 @@ class ModelRunner:
             * self.dtype.itemsize
             * self.num_kv_layers
         )
+        if self.is_hybrid_swa:
+            # Bytes per full-pool token, with the SWA pool scaled by its ratio, as in SGLang.
+            per_layer_page = cache_per_page // self.num_kv_layers
+            cache_per_page = int(
+                per_layer_page
+                * (
+                    len(self.full_attention_layer_ids)
+                    + config.swa_full_tokens_ratio * len(self.swa_attention_layer_ids)
+                )
+            )
         if config.loop_cache_policy == "last_exited":
             assert isinstance(self.model.model, BaseLoopedModel)
             from loopsgl.kvcache.last_exited import LastExitedKVCache
@@ -213,11 +265,43 @@ class ModelRunner:
             num_pages = config.max_total_tokens // config.page_size
 
         assert num_pages > 0, "Not enough memory for KV cache, try increasing --memory-ratio"
+        if self.is_hybrid_swa:
+            return self._solve_swa_pool_sizes(num_pages, config)
         num_tokens = num_pages * config.page_size * self.num_kv_layers // full_depth_layers
         real_kv_size = (num_pages + 1) * cache_per_page
         logger.info(
             f"Allocating {num_tokens} tokens for KV cache (full-depth capacity), "
             f"K + V = {mem_GB(real_kv_size)}"
+        )
+        return num_pages
+
+    def _solve_swa_pool_sizes(self, num_pages: int, config: EngineConfig) -> int:
+        """Size the SWA pool as swa_full_tokens_ratio of the full pool, as SGLang does."""
+        page_size = config.page_size
+        full_tokens = num_pages * page_size
+        swa_tokens = int(full_tokens * config.swa_full_tokens_ratio) // page_size * page_size
+        # Prefill charges up to a window plus a page of SWA rows per request.
+        if self.sliding_window_size + page_size >= swa_tokens:
+            raise ValueError(
+                f"SWA pool ({swa_tokens} tokens) cannot hold even one request: "
+                f"the prefill admission floor is sliding_window_size "
+                f"({self.sliding_window_size}) + page_size ({page_size}). "
+                f"Increase --swa-full-tokens-ratio or the total KV budget."
+            )
+        self.num_swa_pages = swa_tokens // page_size
+        row_bytes = (
+            2
+            * config.model_config.head_dim
+            * div_even(config.model_config.num_kv_heads, config.tp_info.size, allow_replicate=True)
+            * self.dtype.itemsize
+        )
+        real_kv_size = row_bytes * (
+            (full_tokens + page_size) * len(self.full_attention_layer_ids)
+            + (swa_tokens + page_size) * len(self.swa_attention_layer_ids)
+        )
+        logger.info(
+            f"Use sliding window memory pool. full_layer_tokens={full_tokens}, "
+            f"swa_layer_tokens={swa_tokens}, K + V = {mem_GB(real_kv_size)}"
         )
         return num_pages
 
@@ -247,13 +331,13 @@ class ModelRunner:
         with profile_range("cb.compute.prefill" if batch.is_prefill else "cb.compute.decode"):
             if args.needs_logprobs_or_trace:
                 logits, scores = self._forward_with_logprobs(batch, args)
-                next_tokens_gpu = self._sample_with_trace(logits[: batch.size], args)
+                next_tokens_gpu = self._sample_with_trace(logits[: batch.size], args, batch)
                 scores = self.sampler.compute_logprobs(
                     logits[: batch.size], next_tokens_gpu, args, scores
                 )
             else:
                 logits = self._forward_logits(batch)
-                next_tokens_gpu = self._sample_logits(logits[: batch.size], args)
+                next_tokens_gpu = self._sample_logits(logits[: batch.size], args, batch)
                 scores = None
             next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
             host_scores = scores.copy_to_cpu() if scores is not None else None
@@ -291,11 +375,20 @@ class ModelRunner:
             batch.record_metadata_ready()
             return self.model.forward()
 
-    def _sample_logits(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
-        return self.sampler.sample(logits, args).to(torch.int32)
+    def _sample_logits(
+        self, logits: torch.Tensor, args: BatchSamplingArgs, batch: ForwardBatch
+    ) -> torch.Tensor:
+        positions = None
+        if args.sampling_seeds is not None:
+            # As in SGLang's SamplingPipeline: the position of each row's last token, whose
+            # sequence length counts that token in prefill and decode alike.
+            positions = batch.seq_lens[: batch.size] - 1
+        return self.sampler.sample(logits, args, positions).to(torch.int32)
 
-    def _sample_with_trace(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
-        tokens = self._sample_logits(logits, args)
+    def _sample_with_trace(
+        self, logits: torch.Tensor, args: BatchSamplingArgs, batch: ForwardBatch
+    ) -> torch.Tensor:
+        tokens = self._sample_logits(logits, args, batch)
         if args.forced_token_ids is not None:
             tokens = torch.where(args.forced_token_ids >= 0, args.forced_token_ids, tokens)
         return tokens

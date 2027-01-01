@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-
 import pytest
 import torch
 from loopsgl.kernel import test_tensor as check_tensor

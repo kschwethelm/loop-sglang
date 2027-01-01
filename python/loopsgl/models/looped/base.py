@@ -105,6 +105,40 @@ class BaseLoopedModel(ABC, nn.Module):
     def coda_cache_layer_index(self, layer_id: int) -> int:
         return self.num_kv_layers - self.num_coda_layers + layer_id
 
+    def attention_sliding_window_sizes(self) -> dict[str, list[int]]:
+        """Return the window of each attention layer of the prelude, core and coda, in order.
+
+        A window is the number of preceding tokens a layer attends to, and -1 means full attention.
+        """
+        return {
+            "prelude": [-1] * self.num_prelude_layers,
+            "core": [-1] * self.num_core_layers,
+            "coda": [-1] * self.num_coda_layers,
+        }
+
+    def get_hybrid_layer_ids(self) -> tuple[list[int], list[int]]:
+        """Split the KV cache layer indices into sliding-window and full attention layers.
+
+        This is SGLang's get_hybrid_layer_ids over cache layer indices instead of model layers.
+        Each core cache layer takes the window of its physical layer; depth-indexed KV repeats
+        the core layers once per loop step.
+        """
+        if self.loop_cache_policy == "last_exited":
+            raise ValueError("Hybrid SWA memory does not support last-exited KV.")
+        windows = self.attention_sliding_window_sizes()
+        kv_windows = [-1] * self.num_kv_layers
+        for layer_id, window in enumerate(windows["prelude"]):
+            kv_windows[self.prelude_cache_layer_index(layer_id)] = window
+        steps = self.loop_steps if self.loop_cache_policy == "depth_indexed" else 1
+        for loop_step in range(steps):
+            for layer_id, window in enumerate(windows["core"]):
+                kv_windows[self.core_cache_layer_index(layer_id, loop_step)] = window
+        for layer_id, window in enumerate(windows["coda"]):
+            kv_windows[self.coda_cache_layer_index(layer_id)] = window
+        swa_attention_layer_ids = [i for i, window in enumerate(kv_windows) if window >= 0]
+        full_attention_layer_ids = [i for i, window in enumerate(kv_windows) if window < 0]
+        return swa_attention_layer_ids, full_attention_layer_ids
+
     def cdb_state_spec(self) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
         """Describe shapes and dtypes of per-token states retained between CDB execution stages."""
         raise NotImplementedError(f"{type(self).__name__} does not support staged state pools")

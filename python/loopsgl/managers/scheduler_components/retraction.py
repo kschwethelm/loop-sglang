@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List
 
 from loopsgl.kvcache.base import RetractionBackup
+from loopsgl.managers.scheduler_components.prefill import PrefillAdder
 
 if TYPE_CHECKING:
     from loopsgl.core import Req
@@ -40,6 +41,9 @@ class RetractionManager:
         assert req.kv.retraction_backup is None
         assert req.kv.kv_committed_len == req.device_len - 1
         assert req.device_len == req.total_len, "Drain outstanding results before offloading."
+        if self.cache_manager.supports_swa():
+            # No forward runs, so the copy keeps only the window rows the next decode reads.
+            self.cache_manager.retire_window(req, req.kv.kv_committed_len)
         needed_bytes = self.kv_cache.cpu_copy_size(req.kv.kv_committed_len)
         if needed_bytes > self.max_cpu_bytes - self.cpu_bytes:
             raise RuntimeError(
@@ -49,7 +53,8 @@ class RetractionManager:
             )
         indices = self.cache_manager.page_table[req.kv.req_pool_idx, : req.kv.kv_committed_len]
         backup = RetractionBackup(self.kv_cache.get_cpu_copy(indices), req.kv.kv_committed_len)
-        assert backup.nbytes == needed_bytes
+        # Hybrid SWA copies keep SWA rows only inside the window, below the bound.
+        assert backup.nbytes <= needed_bytes
         req.kv.retraction_backup = backup
         self.retracted_queue.append(req)
         self.cpu_bytes += backup.nbytes
@@ -84,8 +89,12 @@ class RetractionManager:
         req.is_retracted = False
         self.decode_manager.filter_reqs([req])
 
-    def resume_retracted_reqs(self) -> List[Req]:
-        """Readmit offloaded requests when their snapshot and next decode step fit."""
+    def resume_retracted_reqs(self, new_token_ratio: float | None = None) -> List[Req]:
+        """Readmit offloaded requests when their snapshot and next decode step fit.
+
+        With new_token_ratio, a request also waits until SGLang's admission would
+        readmit it, so the estimated decodes of the running requests keep their room.
+        """
         if (
             self.min_free_slots_delay is not None
             and self.min_free_slots_delay > 1
@@ -93,6 +102,19 @@ class RetractionManager:
             and self.table_manager.available_size < self.min_free_slots_delay
         ):
             return []
+        adder = None
+        if new_token_ratio is not None:
+            adder = PrefillAdder(
+                token_budget=0,
+                chunk_budget=None,
+                reserved_size=0,
+                cache_manager=self.cache_manager,
+                table_manager=self.table_manager,
+                watermark=self.watermark,
+                has_running_reqs=self.table_manager.allocated_size > 0,
+                new_token_ratio=new_token_ratio,
+                running_reqs=tuple(self.decode_manager.running_reqs),
+            )
         resumed: List[Req] = []
         while self.retracted_queue and self.table_manager.available_size > 0:
             req = self.retracted_queue[0]
@@ -105,7 +127,11 @@ class RetractionManager:
                 if self.table_manager.allocated_size == 0:
                     self.cache_manager.check_restore_capacity(req, reserved_size, watermark)
                 break
+            if adder is not None and not adder.check_restore(req):
+                break
             self.retraction_restore(req)
+            if adder is not None:
+                adder.commit_restore(req)
             resumed.append(req)
         return resumed
 

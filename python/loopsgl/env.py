@@ -67,6 +67,18 @@ class EnvClassSingleton:
     # backend runtime
     FLASHINFER_USE_TENSOR_CORES = EnvOption()
     DISABLE_OVERLAP_SCHEDULING = EnvBool(False)
+    # Tokens that must slide out of a window before its rows are freed, as in SGLang.
+    SWA_EVICTION_INTERVAL = EnvInt(128)
+
+    # scheduler token budgeting and admission, as SGLang's SGLANG_* variables
+    INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
+    MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
+    NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
+    RETRACT_DECODE_STEPS = EnvInt(20)
+    CLIP_MAX_NEW_TOKENS_ESTIMATION = EnvInt(4096)
+    # Scales the projected decode peak that admits an ignore_eos request; values
+    # below 1 count as 1, which admits by the projection as is.
+    DECODE_PROJECTION_HEADROOM = EnvFloat(1.0)
     ENABLE_NVTX = EnvBool(False)
     PYNCCL_MAX_BUFFER_SIZE = EnvMem(1024**3)
 

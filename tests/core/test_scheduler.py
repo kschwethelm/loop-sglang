@@ -32,6 +32,10 @@ def test_cdb_scheduling_lifecycle(
     scheduler.max_depth, scheduler.min_coda_batch_size = 4, 1
     scheduler.metadata_ready = None
     scheduler.retraction_mode, scheduler.num_retracted_reqs = "offload", 0
+    scheduler.config = SimpleNamespace(
+        admission_policy="new_token_ratio", schedule_conservativeness=1.0
+    )
+    scheduler.init_new_token_ratio_tracker()
     scheduler.stream = Mock()
     scheduler.model_runner = SimpleNamespace(stream=Mock())
     scheduler.cache_manager = Mock(version_pool=None)

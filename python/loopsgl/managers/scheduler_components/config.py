@@ -40,11 +40,14 @@ class SchedulerConfig(EngineConfig):
     chunked_prefill_size: int = 8192
     min_free_slots_delay: int | None = None
     watermark: float = 0.0
+    admission_policy: str = "new_token_ratio"
+    schedule_conservativeness: float = 1.0
     retraction_mode: str = "offload"
     retraction_cpu_memory_gb: float = 16.0
     disable_radix_cache: bool = False
     enable_cuda_event_timing: bool = False
     decode_log_interval: int = 40
+    reasoning_parser: str | None = None
 
     # networking config
     _unique_suffix: str = field(default_factory=_get_pid_suffix)
@@ -87,6 +90,10 @@ class SchedulerConfig(EngineConfig):
             raise ValueError("decode_log_interval must be positive.")
         if not 0.0 <= self.watermark < 1.0:
             raise ValueError("watermark must be in [0.0, 1.0).")
+        if self.admission_policy not in {"new_token_ratio", "greedy"}:
+            raise ValueError("admission_policy must be 'new_token_ratio' or 'greedy'.")
+        if not isfinite(self.schedule_conservativeness) or self.schedule_conservativeness < 0:
+            raise ValueError("schedule_conservativeness must be finite and non-negative.")
         if self.retraction_mode not in {"none", "recompute", "offload"}:
             raise ValueError("retraction_mode must be 'none', 'recompute', or 'offload'.")
         if not isfinite(self.retraction_cpu_memory_gb) or self.retraction_cpu_memory_gb <= 0:
@@ -113,6 +120,13 @@ class SchedulerConfig(EngineConfig):
         if self.min_free_slots_delay is not None:
             threshold = min(self.min_free_slots_delay, self.max_running_req)
             object.__setattr__(self, "min_free_slots_delay", threshold if threshold > 1 else None)
+
+    def hybrid_swa_unsupported_reason(self) -> str | None:
+        if self.scheduler == "cdb":
+            return "CDB"
+        if not self.disable_radix_cache:
+            return "the radix cache; pass --disable-radix-cache to enable it"
+        return super().hybrid_swa_unsupported_reason()
 
     @property
     def zmq_backend_addr(self) -> str:

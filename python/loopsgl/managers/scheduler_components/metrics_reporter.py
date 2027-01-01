@@ -53,7 +53,7 @@ class SchedulerMetricsReporter:
         cache = self.scheduler.cache_manager
         total = cache.num_pages * cache.page_size
         evictable = cache.prefix_cache.size_info.evictable_size
-        available = len(cache.free_slots) * cache.page_size + evictable
+        available = cache.free_size + evictable
         num_used = total - available
         token_usage = num_used / total
         if cache.version_pool is not None:
@@ -63,6 +63,31 @@ class SchedulerMetricsReporter:
             available_slots = pool.available_slots + evictable * pool.slots_per_token
             token_usage = max(token_usage, 1 - available_slots / (pool.num_kv_slots - 1))
         return num_used, token_usage
+
+    def _swa_token_usage(self) -> tuple[int, float] | None:
+        """Report the sliding-window pool separately, as SGLang's PoolStats does."""
+        swa = self.scheduler.cache_manager.swa_allocator
+        if swa is None:
+            return None
+        num_used = swa.size_swa - swa.swa_available_size()
+        return num_used, num_used / swa.size_swa
+
+    def _prefill_usage_msg(self) -> str:
+        _, token_usage = self._token_usage()
+        swa_usage = self._swa_token_usage()
+        if swa_usage is None:
+            return f"token usage: {token_usage:.2f}"
+        return f"full token usage: {token_usage:.2f}, swa token usage: {swa_usage[1]:.2f}"
+
+    def _decode_usage_msg(self) -> str:
+        num_used, token_usage = self._token_usage()
+        swa_usage = self._swa_token_usage()
+        if swa_usage is None:
+            return f"#token: {num_used}, token usage: {token_usage:.2f}"
+        return (
+            f"#full token: {num_used}, full token usage: {token_usage:.2f}, "
+            f"#swa token: {swa_usage[0]}, swa token usage: {swa_usage[1]:.2f}"
+        )
 
     def report_prefill_stats(
         self,
@@ -78,12 +103,11 @@ class SchedulerMetricsReporter:
         gap_latency = now - self.last_prefill_stats_tic
         self.last_prefill_stats_tic = now
         input_throughput = prefill_stats.log_input_tokens / gap_latency if gap_latency > 0 else 0.0
-        _, token_usage = self._token_usage()
         logger.info_rank0(
             f"Prefill batch, #new-seq: {prefill_stats.num_new_seqs}, "
             f"#new-token: {prefill_stats.log_input_tokens}, "
             f"#cached-token: {prefill_stats.log_hit_tokens}, "
-            f"token usage: {token_usage:.2f}, "
+            f"{self._prefill_usage_msg()}, "
             f"#running-req: {prefill_stats.num_running_reqs}, "
             f"#queue-req: {len(self.scheduler.prefill_manager.pending_list)}, "
             f"cuda graph: {can_run_cuda_graph}, "
@@ -120,14 +144,10 @@ class SchedulerMetricsReporter:
         num_running_reqs = (
             batch_size if phase == "decode" else self.scheduler.table_manager.allocated_size
         )
-        num_used, token_usage = self._token_usage()
         msg = f"{prefix}, #running-req: {num_running_reqs}, "
         if phase != "decode":
             msg += f"#batch-token: {batch_size}, "
-        msg += (
-            f"#token: {num_used}, token usage: {token_usage:.2f}, "
-            f"cuda graph: {can_run_cuda_graph}, "
-        )
+        msg += f"{self._decode_usage_msg()}, cuda graph: {can_run_cuda_graph}, "
         if phase != "recurrent":
             now = time.perf_counter()
             gap_latency = now - self.last_decode_stats_tic

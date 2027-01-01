@@ -104,9 +104,10 @@ def _assert_kv_close(actual: torch.Tensor, expected: torch.Tensor, token_count: 
             rtol=0,
             atol=0,
         )
-        actual, expected = actual[: -token_count * 4].view(torch.bfloat16), expected[
-            : -token_count * 4
-        ].view(torch.bfloat16)
+        actual, expected = (
+            actual[: -token_count * 4].view(torch.bfloat16),
+            expected[: -token_count * 4].view(torch.bfloat16),
+        )
     # Same bf16 rounding allowance as the logits comparison in _gpu_worker.
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.016)
 
@@ -164,10 +165,13 @@ def _gpu_worker(
         nccl_port=port,
         disable_radix_cache=True,
         retraction_mode="offload",
+        # Greedy admission fills the pool with prompts, so the decodes under pressure retract.
+        admission_policy="greedy",
     )
     scheduler = _ObservedScheduler(config)
     runner = scheduler.model_runner
     scheduler.logits, scheduler.snapshots, scheduler.exits = {}, {}, []
+    scheduler.hashed_positions = []
     scheduler.receive_msg = lambda blocking=False: []
     scheduler.send_result = lambda reply: None
     graph_enabled = runner.graph_runner.can_use_cuda_graph
@@ -184,14 +188,23 @@ def _gpu_worker(
             stats["mixed_depths"] += len(set(depths.tolist())) > 1
         return replay(phase, batch, slots, depths)
 
-    def prescribed_tokens(logits: torch.Tensor, args: Any) -> torch.Tensor:
+    def prescribed_tokens(logits: torch.Tensor, args: Any, batch: Any) -> torch.Tensor:
         assert torch.isfinite(logits).all()
-        result = sample(logits, args)
+        result = sample(logits, args, batch)
         for index, req in enumerate(scheduler.sampling_reqs):
             position = max(0, req.device_len - req.origin_input_len)
             scheduler.logits[req.uid, position] = logits[index].float().cpu().clone()
             result[index] = 2 if eos_early and req.uid == 0 and position == 2 else 8 + req.uid
         return result
+
+    sampler_sample = runner.sampler.sample
+
+    def recording_sample(logits: torch.Tensor, args: Any, positions: Any = None) -> torch.Tensor:
+        # Requests are seeded, so every sampled row hashes its position.
+        assert positions is not None
+        for req, position in zip(scheduler.sampling_reqs, positions.tolist(), strict=True):
+            scheduler.hashed_positions.append((req.uid, position))
+        return sampler_sample(logits, args, positions)
 
     restore = scheduler.retraction_manager.retraction_restore
 
@@ -207,6 +220,7 @@ def _gpu_worker(
         stats["restored"] += 1
 
     runner._sample_logits = prescribed_tokens
+    runner.sampler.sample = recording_sample
     # The fused coda-prelude graph samples greedily inside the replay and would bypass the
     # prescribed tokens; test_cdb_model_runner covers that boundary directly.
     runner.can_fuse_boundary = lambda batch, args: False
@@ -218,6 +232,7 @@ def _gpu_worker(
     def run(uids: list[int], graphs: bool) -> tuple[dict, dict]:
         scheduler.reset_generation()
         scheduler.logits, scheduler.snapshots, scheduler.exits = {}, {}, []
+        scheduler.hashed_positions = []
         scheduler.eos_during_drain = 0
         runner.graph_runner.can_use_cuda_graph = graph_enabled if graphs else lambda batch: False
         for uid in uids:
@@ -226,11 +241,16 @@ def _gpu_worker(
                 TokenizedGenerateReqInput(
                     uid,
                     torch.tensor(prompts[uid], dtype=torch.int32),
+                    # Seeded sampling hashes each token's position; the prescribed tokens
+                    # keep the history fixed.
                     SamplingParams(
+                        temperature=1.0,
                         max_new_tokens=budgets[uid],
                         ignore_eos=not eos_early,
                         replay_exit_depths=depths if replay_exits else None,
+                        sampling_seed=uid + 1,
                     ),
+                    filler_seed=1000 + uid,
                 )
             )
         for _ in range(5000):
@@ -254,6 +274,10 @@ def _gpu_worker(
                 assert len(exits) == count - 1
                 assert all(2 <= depth <= 4 for _, depth in exits)
             assert sum(owner == uid for owner, _ in scheduler.logits) == count
+            # The hashed position is the last token's: consecutive from the prefill through
+            # every coda, including across retraction.
+            hashed = [position for owner, position in scheduler.hashed_positions if owner == uid]
+            assert hashed == list(range(len(prompts[uid]) - 1, len(prompts[uid]) - 1 + count))
         scheduler.cache_manager.clear()
         assert scheduler.table_manager.allocated_size == 0
         assert (

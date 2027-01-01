@@ -7,8 +7,18 @@ import torch
 
 from loopsgl.core import Req
 from loopsgl.kernel.batch import assign_req_to_token_pool_func
-from loopsgl.kvcache import BaseCacheHandle, BaseKVCachePool, MatchResult, create_prefix_cache
+from loopsgl.kvcache import (
+    BaseCacheHandle,
+    BaseKVCachePool,
+    MatchResult,
+    create_prefix_cache,
+    create_token_to_kv_pool_allocator,
+)
+from loopsgl.kvcache.advance import retire_window_rows
+from loopsgl.kvcache.allocator import BaseTokenToKVPoolAllocator, SWATokenToKVPoolAllocator
 from loopsgl.kvcache.last_exited import LastExitedKVCache
+from loopsgl.kvcache.no_prefix_cache import NoPrefixCache
+from loopsgl.kvcache.swa_memory_pool import SWAKVPool
 from loopsgl.model_executor.sample import make_device_tensor
 from loopsgl.utils import div_ceil
 
@@ -22,15 +32,28 @@ class CacheManager:
         disable_radix_cache: bool = False,
         kv_cache: BaseKVCachePool | None = None,
         prefill_loop_steps: int | None = None,
+        token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator | None = None,
+        sliding_window_size: int = -1,
     ) -> None:
-        # Page 0 is reserved for padding; each free slot is a page-aligned start.
+        # Page 0 is reserved for padding; the allocator hands out page-aligned locations.
         device = page_table.device
-        self.free_slots = (
-            torch.arange(1, num_pages + 1, dtype=torch.int32, device=device) * page_size
-        )
+        if token_to_kv_pool_allocator is None:
+            token_to_kv_pool_allocator = create_token_to_kv_pool_allocator(
+                num_pages * page_size, page_size, device, kv_cache
+            )
+        if token_to_kv_pool_allocator.size_full != num_pages * page_size:
+            raise ValueError("The KV allocator does not match the page count.")
+        self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.prefix_cache = create_prefix_cache(
             device=device, disable_radix_cache=disable_radix_cache
         )
+        self.swa_allocator: SWATokenToKVPoolAllocator | None = None
+        if isinstance(token_to_kv_pool_allocator, SWATokenToKVPoolAllocator):
+            # Window retirement assumes that no prefix tree shares the window's rows.
+            if not disable_radix_cache or sliding_window_size < 0:
+                raise ValueError("Hybrid SWA memory requires a sliding window and no radix cache.")
+            self.swa_allocator = token_to_kv_pool_allocator
+        self.sliding_window_size = sliding_window_size
         self.device = device
         self.num_pages = num_pages
         self.page_table = page_table
@@ -49,6 +72,17 @@ class CacheManager:
     def available_size(self) -> int:
         return self.get_available_size()
 
+    def supports_swa(self) -> bool:
+        return self.swa_allocator is not None
+
+    def supports_prefix_sharing(self) -> bool:
+        return not isinstance(self.prefix_cache, NoPrefixCache)
+
+    @property
+    def free_size(self) -> int:
+        """Count free full-attention token locations, excluding evictable prefixes."""
+        return self.token_to_kv_pool_allocator.owner_available_size()
+
     def _watermark_size(self, watermark: float) -> int:
         """Count reserved physical slots, or tokens for a fixed-layout KV pool."""
         if self.version_pool is not None:
@@ -57,7 +91,7 @@ class CacheManager:
 
     def get_available_size(self, watermark: float = 0.0) -> int:
         """Count full-depth token capacity after reserving physical KV headroom."""
-        logical = self.prefix_cache.size_info.evictable_size + len(self.free_slots) * self.page_size
+        logical = self.prefix_cache.size_info.evictable_size + self.free_size
         watermark_size = self._watermark_size(watermark)
         if self.version_pool is None:
             return logical - watermark_size
@@ -74,7 +108,7 @@ class CacheManager:
         if pool is None or self.prefill_loop_steps == pool.loop_steps:
             return self.get_available_size(watermark) - reserved_decode
         # Unequal depths disable prefix reuse, so every available slot is request-free.
-        logical = len(self.free_slots) * self.page_size - reserved_decode
+        logical = self.free_size - reserved_decode
         physical = pool.available_slots - self._watermark_size(watermark)
         physical -= reserved_decode * pool.slots_per_token
         prompt_slots = pool.fixed_groups + self.prefill_loop_steps * pool.core_groups
@@ -89,7 +123,7 @@ class CacheManager:
     def check_capacity(
         self, needed_pages: int, *, num_running_reqs: int = 0, is_prefill: bool = False
     ) -> None:
-        free_pages = len(self.free_slots)
+        free_pages = self.free_size // self.page_size
         evictable_pages = self.prefix_cache.size_info.evictable_size // self.page_size
         available = self.get_prefill_available_size() if is_prefill else self.available_size
         available_pages = available // self.page_size
@@ -112,16 +146,83 @@ class CacheManager:
         )
 
     def check_decode_mem(self, reqs: Iterable[Req]) -> bool:
-        return self.new_pages_required(reqs) * self.page_size <= self.available_size
+        """Whether the next decode step fits after reclaiming expired window rows.
+
+        As in SGLang's check_decode_capacity, reclaimable cache is freed before the check,
+        so the retraction loop converges on what the decode allocation can take.
+        """
+        reqs = list(reqs)
+        needed = self.new_pages_required(reqs) * self.page_size
+        if self.swa_allocator is not None:
+            self.evict_to_free_tokens(reqs, needed)
+            if needed > self.swa_allocator.swa_available_size():
+                return False
+        return needed <= self.available_size
+
+    def evict_to_free_tokens(self, reqs: Iterable[Req], num_tokens: int) -> None:
+        """Retire the expired window rows of decoding requests while the SWA pool lacks num_tokens.
+
+        Without prefix sharing these rows are the only reclaimable SWA cache.
+        The guard is the decode branch of ScheduleBatch.maybe_evict_swa without its eviction
+        interval: a request before its first decode batch may still have its prefill in
+        flight, and the host length lags the token in flight.
+        """
+        allocator = self.swa_allocator
+        assert allocator is not None
+        if allocator.swa_available_size() >= num_tokens:
+            return
+        allocator.free_group_begin()
+        try:
+            for req in reqs:
+                if req.decode_batch_idx >= 1:
+                    self.retire_window(req, req.total_len - 1)
+        finally:
+            allocator.free_group_end()
+
+    def evict_parked_prefill_swa(self, pending_reqs: Iterable[Req]) -> None:
+        """Retire expired SWA rows on parked chunked prefills when no forward is in flight."""
+        allocator = self.swa_allocator
+        assert allocator is not None
+        allocator.free_group_begin()
+        try:
+            for req in pending_reqs:
+                if req.kv.holds_kv and req.inflight_middle_chunks == 0:
+                    self.retire_window(req, req.kv.kv_committed_len)
+        finally:
+            allocator.free_group_end()
+
+    def retire_window(self, req: Req, pre_len: int, *, eviction_interval: int = 1) -> None:
+        """Retire the window rows of a running request behind pre_len."""
+        assert self.swa_allocator is not None
+        retire_window_rows(
+            req,
+            pre_len,
+            sliding_window_size=self.sliding_window_size,
+            page_size=self.page_size,
+            req_to_token=self.page_table,
+            token_to_kv_pool_allocator=self.swa_allocator,
+            eviction_interval=eviction_interval,
+        )
+
+    def _free_req_range(
+        self, req: Req, start: int, end: int, *, reclaimed_versions: int = 0
+    ) -> None:
+        """Free a page-aligned row range, releasing SWA peers only above the window cursor."""
+        row = self.page_table[req.kv.req_pool_idx]
+        split = start
+        if self.swa_allocator is not None:
+            split = min(max(start, req.kv.swa_evicted_seqlen), max(start, end))
+            # Retired rows already released their SWA peers; only the full side remains.
+            self._free(row[start:split], full_only=True)
+        self._free(row[split:end], reclaimed_versions=reclaimed_versions)
 
     def release_req(self, req: Req) -> None:
         """Release request-owned pages and prefix locks without inserting a prefix."""
         handle = req.kv.cache_handle
         assert handle is not None
         allocated_len = req.kv.kv_allocated_len
-        self._free(
-            self.page_table[req.kv.req_pool_idx, handle.cached_len : allocated_len],
-            reclaimed_versions=req.kv.reclaimed_versions,
+        self._free_req_range(
+            req, handle.cached_len, allocated_len, reclaimed_versions=req.kv.reclaimed_versions
         )
         req.kv.reclaimed_versions = 0
         self.unlock(handle)
@@ -143,10 +244,8 @@ class CacheManager:
             physical_slots = None
             if pool is not None and depth is not None:
                 physical_slots = needed_pages * (pool.fixed_groups + depth * pool.core_groups)
-            allocated = self._page_to_token(
-                self._allocate(
-                    needed_pages, num_running_reqs=num_running_reqs, physical_slots=physical_slots
-                )
+            allocated = self._allocate(
+                needed_pages, num_running_reqs=num_running_reqs, physical_slots=physical_slots
             )
             if pool is not None:
                 pool.reserve_versions(allocated, depth)
@@ -168,10 +267,19 @@ class CacheManager:
         assert req.kv.kv_committed_len == 0 and cached_len < req.device_len
         num_pages = div_ceil(cached_len, self.page_size)
         physical_slots = None
+        swa_tail_len = None
         if self.version_pool is not None:
             assert backup is not None
             physical_slots = self.version_pool.restore_slots(backup, cached_len)
-        allocated = self._page_to_token(self._allocate(num_pages, physical_slots=physical_slots))
+        if self.swa_allocator is not None:
+            # Restore SWA rows only for the window tail the snapshot kept.
+            assert backup is not None
+            swa_tail_len = self._restore_swa_tail_len(backup, cached_len)
+        allocated = self._allocate(
+            num_pages, physical_slots=physical_slots, swa_tail_len=swa_tail_len
+        )
+        if swa_tail_len is not None:
+            req.kv.swa_evicted_seqlen = num_pages * self.page_size - swa_tail_len
         if self.version_pool is not None:
             req.kv.reclaimed_versions = self.version_pool.reserve_restore_versions(
                 allocated, backup
@@ -181,8 +289,15 @@ class CacheManager:
                 self.page_table, allocated, [(req.kv.req_pool_idx, 0, num_pages)], self.page_size
             )
         except Exception:
-            self._free(allocated, reclaimed_versions=req.kv.reclaimed_versions)
+            if self.swa_allocator is not None:
+                self.swa_allocator.free_swa_segment(
+                    allocated[req.kv.swa_evicted_seqlen :], start_pos=req.kv.swa_evicted_seqlen
+                )
+                self._free(allocated, full_only=True)
+            else:
+                self._free(allocated, reclaimed_versions=req.kv.reclaimed_versions)
             req.kv.reclaimed_versions = 0
+            req.kv.swa_evicted_seqlen = 0
             raise
         req.kv.kv_committed_len = cached_len
         req.kv.kv_allocated_len = num_pages * self.page_size
@@ -218,10 +333,10 @@ class CacheManager:
         else:
             self._free(duplicate_indices)
         if finished:  # this tail part should be freed
-            self._free(
-                self.page_table[
-                    req.kv.req_pool_idx, new_handle.cached_len : req.kv.kv_allocated_len
-                ],
+            self._free_req_range(
+                req,
+                new_handle.cached_len,
+                req.kv.kv_allocated_len,
                 reclaimed_versions=req.kv.reclaimed_versions,
             )
             req.kv.reclaimed_versions = 0
@@ -232,7 +347,7 @@ class CacheManager:
     def clear(self) -> None:
         """Evict all prefixes and return their pages to the pool when no requests own KV."""
         if (
-            len(self.free_slots) * self.page_size + self.prefix_cache.size_info.evictable_size
+            self.free_size + self.prefix_cache.size_info.evictable_size
             != self.num_pages * self.page_size
         ):
             raise RuntimeError("Cannot clear the KV cache while request pages are in use.")
@@ -242,20 +357,35 @@ class CacheManager:
     def check_integrity(self) -> None:
         self.prefix_cache.check_integrity()
         cache_pages = self.prefix_cache.size_info.total_size // self.page_size
-        if len(self.free_slots) + cache_pages != self.num_pages:
+        free_pages = self.free_size // self.page_size
+        if free_pages + cache_pages != self.num_pages:
             raise RuntimeError(
                 "CacheManager integrity check failed:"
-                f" free_pages({len(self.free_slots)}) +"
+                f" free_pages({free_pages}) +"
                 f" cache_pages({cache_pages}) != num_pages({self.num_pages})"
             )
+        if self.swa_allocator is not None:
+            allocator = self.swa_allocator
+            if allocator.swa_available_size() != allocator.size_swa or bool(
+                allocator.full_to_swa_index_mapping[:-1].any()
+            ):
+                raise RuntimeError(
+                    "SWA integrity check failed:"
+                    f" {allocator.swa_available_size()} of {allocator.size_swa} SWA tokens free."
+                )
         if self.version_pool is not None:
             pool = self.version_pool
             expected = pool.num_kv_slots - 1 - cache_pages * pool.slots_per_token
             if pool.available_slots != expected or int(pool._free_count.item()) != expected:
                 raise RuntimeError("Shared KV slot accounting failed.")
-        if self.page_size > 1:
-            assert torch.all(self.free_slots % self.page_size == 0)
-        assert torch.all(self.free_slots >= self.page_size), "Padding page cannot be allocated."
+        allocators = [self.token_to_kv_pool_allocator]
+        if self.swa_allocator is not None:
+            allocators = [
+                self.swa_allocator.full_attn_allocator,
+                self.swa_allocator.swa_attn_allocator,
+            ]
+        for allocator in allocators:
+            assert torch.all(allocator.free_pages >= 1), "Padding page cannot be allocated."
 
     def finalize_last_exited(self, reqs: List[Req], depths: List[int]) -> None:
         """Publish completed decode depths before freed rows can be reused."""
@@ -286,10 +416,16 @@ class CacheManager:
     def restore_fits(self, req: Req, reserved_size: int, watermark: float) -> bool:
         """Check independent logical and physical budgets without token rounding."""
         evictable = self.prefix_cache.size_info.evictable_size
-        logical_available = len(self.free_slots) * self.page_size + evictable
+        logical_available = self.free_size + evictable
         logical_needed = div_ceil(req.device_len, self.page_size) * self.page_size
         watermark_size = self._watermark_size(watermark)
         pool = self.version_pool
+        if self.swa_allocator is not None:
+            if (
+                self._restore_swa_needed(req, reserved_size)
+                > self.swa_allocator.swa_available_size()
+            ):
+                return False
         if pool is None:
             return logical_needed + reserved_size + watermark_size <= logical_available
         if logical_needed + reserved_size > logical_available:
@@ -305,6 +441,15 @@ class CacheManager:
         """Reject an unrestorable snapshot when no running request can free space."""
         if self.restore_fits(req, reserved_size, watermark):
             return
+        if self.swa_allocator is not None:
+            swa_needed = self._restore_swa_needed(req, reserved_size)
+            swa_available = self.swa_allocator.swa_available_size()
+            if swa_needed > swa_available:
+                raise RuntimeError(
+                    f"SWA KV cache exhausted restoring request {req.uid}: "
+                    f"{swa_needed} SWA tokens needed, {swa_available} available, "
+                    f"{self.swa_allocator.size_swa} total."
+                )
         watermark_size = self._watermark_size(watermark)
         pool = self.version_pool
         if pool is None:
@@ -318,7 +463,7 @@ class CacheManager:
         physical_needed = slots + pool.slots_per_token * (1 + reserved_size) + watermark_size
         physical_available = pool.available_slots + pool.slots_per_token * evictable
         logical_needed = req.device_len + reserved_size
-        logical_available = len(self.free_slots) + evictable
+        logical_available = self.free_size + evictable
         raise RuntimeError(
             f"KV cache exhausted restoring request {req.uid}: "
             f"{physical_needed} KV slots needed, {physical_available} available; "
@@ -327,34 +472,67 @@ class CacheManager:
 
     @contextmanager
     def lazy_free_region(self):
-        def lazy_free(indices: torch.Tensor, *, reclaimed_versions: int = 0) -> None:
-            lazy_free_list.append((indices[:: self.page_size], reclaimed_versions))
+        """Batch frees, as SGLang's free_group_begin() and free_group_end() do."""
+
+        def lazy_free_versions(indices: torch.Tensor, released: int) -> None:
+            lazy_free_list.append((indices, released))
 
         lazy_free_list: List[Tuple[torch.Tensor, int]] = []
+        self._free_versions = lazy_free_versions
+        self.token_to_kv_pool_allocator.free_group_begin()
         try:
-            self._free = lazy_free
             yield
         finally:
-            del self._free
+            del self._free_versions
             if lazy_free_list:
-                if self.version_pool is not None:
-                    indices = torch.cat([item[0] for item in lazy_free_list])
-                    pool = self.version_pool
-                    reclaimed = sum(item[1] for item in lazy_free_list)
-                    released = len(indices) * pool.slots_per_token - pool.core_groups * reclaimed
-                    self.version_pool.free_versions(indices, released)
-                self.free_slots = torch.cat(
-                    [self.free_slots] + [item[0] for item in lazy_free_list]
+                assert self.version_pool is not None
+                self.version_pool.free_versions(
+                    torch.cat([item[0] for item in lazy_free_list]),
+                    sum(item[1] for item in lazy_free_list),
                 )
+            self.token_to_kv_pool_allocator.free_group_end()
+
+    def _free_versions(self, indices: torch.Tensor, released: int) -> None:
+        assert self.version_pool is not None
+        self.version_pool.free_versions(indices, released)
+
+    def _restore_swa_needed(self, req: Req, reserved_size: int) -> int:
+        """Count the SWA rows of a restored window tail, the next decode's pages, and reserved_size."""
+        backup = req.kv.retraction_backup
+        assert backup is not None
+        swa_tail_len = self._restore_swa_tail_len(backup.cpu_tensors, backup.cached_len)
+        decode_pages = div_ceil(req.device_len, self.page_size) - div_ceil(
+            backup.cached_len, self.page_size
+        )
+        return swa_tail_len + decode_pages * self.page_size + reserved_size
+
+    def _restore_swa_tail_len(self, backup: torch.Tensor, cached_len: int) -> int:
+        """Count the page-aligned SWA tail that a CPU snapshot holds."""
+        kv_cache = self.token_to_kv_pool_allocator.get_kvcache()
+        assert isinstance(kv_cache, SWAKVPool)
+        num_swa = kv_cache.restore_swa_tokens(backup, cached_len)
+        # The snapshot's SWA rows start at its page-aligned window cursor; the restored
+        # allocation extends them through the last allocated page.
+        tail = div_ceil(cached_len, self.page_size) * self.page_size - (cached_len - num_swa)
+        assert num_swa >= 0 and tail % self.page_size == 0
+        return tail
 
     def _allocate(
-        self, needed_pages: int, *, num_running_reqs: int = 0, physical_slots: int | None = None
+        self,
+        needed_pages: int,
+        *,
+        num_running_reqs: int = 0,
+        physical_slots: int | None = None,
+        swa_tail_len: int | None = None,
     ) -> torch.Tensor:
+        """Allocate whole pages and return their token locations."""
+        assert self.token_to_kv_pool_allocator.free_group is None, "Allocate outside free groups."
         pool = self.version_pool
         if pool is None:
             self.check_capacity(needed_pages, num_running_reqs=num_running_reqs)
         evictable = self.prefix_cache.size_info.evictable_size // self.page_size
-        if needed_pages > len(self.free_slots) + evictable:
+        free_pages = self.free_size // self.page_size
+        if needed_pages > free_pages + evictable:
             raise RuntimeError("KV cache has insufficient logical token handles.")
         needed_slots = (
             needed_pages * pool.slots_per_token
@@ -366,15 +544,23 @@ class CacheManager:
             self.check_capacity(needed_pages, num_running_reqs=num_running_reqs)
             raise RuntimeError("KV cache has insufficient physical KV slots.")
         self._evict(deficit)
-        if len(self.free_slots) < needed_pages:
-            raise RuntimeError("KV cache eviction did not free enough logical handles.")
-        allocated = self.free_slots[:needed_pages]
-        self.free_slots = self.free_slots[needed_pages:]
+        allocator = self.token_to_kv_pool_allocator
+        need_size = needed_pages * self.page_size
+        if swa_tail_len is not None:
+            assert self.swa_allocator is not None
+            allocated = self.swa_allocator.alloc_swa_tail(need_size, swa_tail_len)
+        else:
+            allocated = allocator.alloc(need_size)
+        if allocated is None:
+            raise RuntimeError(
+                f"KV cache exhausted: requested {need_size} tokens. {allocator.debug_print()}"
+            )
         return allocated
 
     def _deficit(self, needed_pages: int, needed_slots: int | None = None) -> int:
         """Count the pages to evict before an allocation."""
-        deficit = max(0, needed_pages - len(self.free_slots))
+        free_pages = self.free_size // self.page_size
+        deficit = max(0, needed_pages - free_pages)
         if (pool := self.version_pool) is not None:
             if needed_slots is None:
                 needed_slots = needed_pages * pool.slots_per_token
@@ -386,28 +572,28 @@ class CacheManager:
         if num_pages:
             evicted = self.prefix_cache.evict(num_pages * self.page_size)
             # Eviction must make capacity available to the next allocation immediately.
-            CacheManager._free(self, evicted)
+            self._free(evicted)
 
     def make_available(self, num_pages: int) -> None:
         """Evict prefixes until the given number of available pages is free."""
         self._evict(self._deficit(num_pages))
 
-    def _free(self, indices: torch.Tensor, *, reclaimed_versions: int = 0) -> None:
+    def _free(
+        self, indices: torch.Tensor, *, reclaimed_versions: int = 0, full_only: bool = False
+    ) -> None:
+        """Release page-aligned segments of whole pages."""
         if len(indices) > 0:
             pool = self.version_pool
             if pool is not None:
-                pool.free_versions(
-                    indices,
-                    len(indices) * pool.slots_per_token - pool.core_groups * reclaimed_versions,
+                self._free_versions(
+                    indices[:: self.page_size],
+                    len(indices) // self.page_size * pool.slots_per_token
+                    - pool.core_groups * reclaimed_versions,
                 )
-            self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
-
-    def _page_to_token(self, pages: torch.Tensor) -> torch.Tensor:
-        if self.page_size == 1:
-            return pages
-        # [X * page_size] -> [X * page_size, ..., X * page_size + page_size - 1]
-        offsets = torch.arange(self.page_size, device=self.device, dtype=torch.int32)
-        return (pages.unsqueeze(1) + offsets).flatten()
+            if full_only:
+                self.token_to_kv_pool_allocator.free_full(indices)
+            else:
+                self.token_to_kv_pool_allocator.free(indices)
 
 
 def _write_page_table(
