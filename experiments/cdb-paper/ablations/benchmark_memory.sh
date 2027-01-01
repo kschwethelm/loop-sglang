@@ -96,6 +96,7 @@ for repeat in $(seq 0 $((REPEATS - 1))); do
                 last_exited) cache_tokens="$last_exited_cache_tokens"; page_size=1 ;;
             esac
             args+=(
+                --admission-policy greedy
                 --model-path "$MODEL_ID"
                 --dataset-name custom --dataset-path "$WORKLOAD"
                 --custom-input-format token-ids --no-shuffle

@@ -75,6 +75,7 @@ for repeat in $(seq 0 $((REPEATS - 1))); do
 
             echo "=== repeat: $repeat  width: $width  min coda batch: $min_coda ==="
             args=(
+                --admission-policy greedy
                 --scheduler cdb --exit-threshold "$THRESHOLD"
                 --model-path "$MODEL_ID"
                 "${MODEL_ARGS[@]}"

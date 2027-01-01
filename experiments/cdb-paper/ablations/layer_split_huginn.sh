@@ -64,6 +64,7 @@ for repeat in $(seq 0 $((REPEATS - 1))); do
                     exit 1
                 fi
                 args+=(
+                    --admission-policy greedy
                     --model-path "$MODEL_ID"
                     "${MODEL_ARGS[@]}"
                     --dataset-name custom --dataset-path "$WORKLOAD"

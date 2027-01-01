@@ -1,5 +1,7 @@
 """
 Test that CacheManager._allocate correctly handles eviction with page_size > 1.
+
+_allocate returns the token locations of whole pages, as the KV allocators do.
 """
 
 from __future__ import annotations
@@ -37,9 +39,27 @@ def _assert_all_page_aligned(tensor: torch.Tensor, page_size: int, label: str = 
     if len(tensor) == 0:
         return
     misaligned = tensor[tensor % page_size != 0]
-    assert (
-        len(misaligned) == 0
-    ), f"{label} contains non-page-aligned values: {misaligned.tolist()}, page_size={page_size}"
+    assert len(misaligned) == 0, (
+        f"{label} contains non-page-aligned values: {misaligned.tolist()}, page_size={page_size}"
+    )
+
+
+def _free_page_starts(cm: CacheManager) -> torch.Tensor:
+    """Return the first token location of every free page."""
+    allocator = cm.token_to_kv_pool_allocator
+    if cm.page_size == 1:
+        return allocator.free_pages
+    return allocator.free_pages * cm.page_size
+
+
+def _assert_whole_pages(tokens: torch.Tensor, page_size: int) -> torch.Tensor:
+    """Assert that tokens cover whole consecutive pages and return the page starts."""
+    assert len(tokens) % page_size == 0
+    starts = tokens[::page_size]
+    _assert_all_page_aligned(starts, page_size, "page starts")
+    offsets = torch.arange(page_size, dtype=tokens.dtype)
+    torch.testing.assert_close(tokens.view(-1, page_size), starts.unsqueeze(1) + offsets)
+    return starts
 
 
 def _assert_no_overlap(pages: torch.Tensor, page_size: int):
@@ -59,14 +79,14 @@ def test_padding_page_is_reserved(page_size: int) -> None:
     """Real pages remain allocatable and reusable while page 0 stays reserved."""
     cm = _make_cache_manager(num_pages=4, page_size=page_size)
     assert cm.available_size == 4 * page_size
-    pages = cm._allocate(4)
+    tokens = cm._allocate(4)
+    pages = _assert_whole_pages(tokens, page_size)
     torch.testing.assert_close(pages, torch.arange(1, 5, dtype=torch.int32) * page_size)
-    tokens = cm._page_to_token(pages)
     assert tokens.min() == page_size
     assert tokens.max() == 5 * page_size - 1
     cm._free(tokens)
     cm.check_integrity()
-    torch.testing.assert_close(cm._allocate(4), pages)
+    torch.testing.assert_close(cm._allocate(4), tokens)
 
 
 class TestAllocateEvictPageAlignment:
@@ -80,7 +100,7 @@ class TestAllocateEvictPageAlignment:
 
         # Exhaust all free pages
         cm._allocate(num_pages)
-        assert len(cm.free_slots) == 0
+        assert cm.free_size == 0
 
         # Insert 2 pages worth of data into the cache (evictable)
         input_ids = torch.arange(page_size * 2, dtype=torch.int32)
@@ -89,9 +109,9 @@ class TestAllocateEvictPageAlignment:
         _insert_evictable(cm, input_ids, indices)
 
         # Allocate 1 page — triggers eviction
-        allocated = cm._allocate(1)
+        allocated = _assert_whole_pages(cm._allocate(1), page_size)
         _assert_all_page_aligned(allocated, page_size, "allocated")
-        _assert_all_page_aligned(cm.free_slots, page_size, "_free_slots after evict")
+        _assert_all_page_aligned(_free_page_starts(cm), page_size, "free pages after evict")
 
     def test_consecutive_allocations_after_evict_no_overlap(self):
         """Multiple allocations after eviction must not produce overlapping pages."""
@@ -108,15 +128,15 @@ class TestAllocateEvictPageAlignment:
         _insert_evictable(cm, input_ids, indices)
 
         # Allocate 2 pages one by one
-        page_a = cm._allocate(1)
-        page_b = cm._allocate(1)
+        page_a = _assert_whole_pages(cm._allocate(1), page_size)
+        page_b = _assert_whole_pages(cm._allocate(1), page_size)
         all_pages = torch.cat([page_a, page_b])
 
         _assert_all_page_aligned(all_pages, page_size, "all_pages")
         _assert_no_overlap(all_pages, page_size)
 
-    def test_free_slots_stay_page_aligned_after_evict(self):
-        """_free_slots must remain page-aligned after eviction refills them."""
+    def test_free_pages_stay_page_aligned_after_evict(self):
+        """Free pages must remain page-aligned after eviction refills them."""
         page_size = 8
         num_pages = 8
         cm = _make_cache_manager(num_pages, page_size)
@@ -131,11 +151,11 @@ class TestAllocateEvictPageAlignment:
         indices = torch.arange(page_size, page_size + n_tokens, dtype=torch.int32)
         _insert_evictable(cm, input_ids, indices)
 
-        # Allocate 1 page — evicts and refills _free_slots
+        # Allocate 1 page — evicts and refills the free pages
         cm._allocate(1)
 
-        # All remaining free slots must be page-aligned
-        _assert_all_page_aligned(cm.free_slots, page_size, "_free_slots")
+        # All remaining free pages must be page-aligned
+        _assert_all_page_aligned(_free_page_starts(cm), page_size, "free pages")
 
     def test_allocate_exact_pages_needed_from_evict(self):
         """When exactly N pages are needed, eviction must provide at least N pages."""
@@ -153,13 +173,13 @@ class TestAllocateEvictPageAlignment:
         _insert_evictable(cm, input_ids, indices)
 
         # Allocate 2 pages at once — needs eviction of at least 2 pages
-        allocated = cm._allocate(2)
+        allocated = _assert_whole_pages(cm._allocate(2), page_size)
         assert len(allocated) == 2
         _assert_all_page_aligned(allocated, page_size, "allocated")
         _assert_no_overlap(allocated, page_size)
 
-    def test_page_to_token_expansion_correct_after_evict(self):
-        """_page_to_token on eviction-allocated pages must produce correct consecutive ranges."""
+    def test_token_expansion_correct_after_evict(self):
+        """Eviction-allocated pages must expand to correct consecutive ranges."""
         page_size = 4
         num_pages = 4
         cm = _make_cache_manager(num_pages, page_size)
@@ -172,8 +192,8 @@ class TestAllocateEvictPageAlignment:
         _insert_evictable(cm, input_ids, indices)
 
         # Allocate 2 pages via eviction
-        pages = cm._allocate(2)
-        tokens = cm._page_to_token(pages)
+        tokens = cm._allocate(2)
+        pages = tokens[::page_size]
 
         # Each page should expand to page_size consecutive tokens
         assert len(tokens) == 2 * page_size
@@ -189,12 +209,10 @@ class TestAllocateEvictPageAlignment:
         cm = _make_cache_manager(num_pages, page_size)
 
         # Allocate 2 pages (simulating a request using them)
-        pages_for_cache = cm._allocate(2)
-        # free_slots: 6 pages remaining
+        token_indices = cm._allocate(2)
+        # 6 free pages remain
 
         # Insert those 2 pages into radix cache (simulating a finished request)
-        # The token indices come from _page_to_token expansion of the allocated pages
-        token_indices = cm._page_to_token(pages_for_cache)
         n_tokens = len(token_indices)
         input_ids = torch.arange(n_tokens, dtype=torch.int32)
         _insert_evictable(cm, input_ids, token_indices)
@@ -205,12 +223,12 @@ class TestAllocateEvictPageAlignment:
 
         # Now exhaust free slots and trigger eviction
         cm._allocate(6)
-        assert len(cm.free_slots) == 0
+        assert cm.free_size == 0
 
         # Allocate 1 more page — must evict from cache
-        allocated = cm._allocate(1)
+        allocated = _assert_whole_pages(cm._allocate(1), page_size)
         _assert_all_page_aligned(allocated, page_size, "allocated after evict")
-        _assert_all_page_aligned(cm.free_slots, page_size, "_free_slots after evict")
+        _assert_all_page_aligned(_free_page_starts(cm), page_size, "free pages after evict")
 
 
 if __name__ == "__main__":

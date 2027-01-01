@@ -41,13 +41,14 @@ class CppCDBScheduler(CDBScheduler):
             or runner.model.model.loop_params.exit_threshold is None
             or config.enable_cuda_event_timing
             or runner.page_table.shape[1] % config.page_size
+            or self.cache_manager.swa_allocator is not None
             or ENV.DISABLE_OVERLAP_SCHEDULING
         ):
             raise ValueError(
                 "The C++ scheduler requires refill, one GPU, the fa attention backend, CUDA graphs "
                 "up to the maximum number of running requests, an exit threshold, no CUDA event "
-                "timing, a page size that divides the length of the page table, and overlap "
-                "scheduling."
+                "timing, a page size that divides the length of the page table, no hybrid SWA "
+                "memory, and overlap scheduling."
             )
         self.loop = LoopScheduler(
             runner,
@@ -63,6 +64,7 @@ class CppCDBScheduler(CDBScheduler):
         # Whether the requests of the last coda already account for its tokens.
         self.coda_completed = False
         self.kv_freed = False
+        self.admission_changed = True
 
     def _event_loop_iteration(self) -> None:
         if self.loop_active:
@@ -75,7 +77,11 @@ class CppCDBScheduler(CDBScheduler):
     @staticmethod
     def _supports(req: Req) -> bool:
         params = req.sampling_params
-        return not req.return_logprob and params.trace_decode_token_ids is None
+        return not (
+            req.return_logprob
+            or params.trace_decode_token_ids is not None
+            or (params.sampling_seed is not None and not params.is_greedy)
+        )
 
     def _run_core(self, tokens: Sequence[CDBDecodeToken]) -> None:
         """Hand all decode tokens to the C++ thread, which starts with this step."""
@@ -91,6 +97,7 @@ class CppCDBScheduler(CDBScheduler):
             return
         self._stage_cache = None
         self.loop_active = True
+        self.admission_changed = True
         self._lend_pages()
         loop_tokens = self._take_ready_tokens()
         self.model_runner.stream.wait_stream(self.stream)
@@ -166,9 +173,12 @@ class CppCDBScheduler(CDBScheduler):
 
     def _can_admit(self) -> bool:
         pending = self.prefill_manager.pending_list
-        return bool(pending and pending[0].kv.holds_kv) or (
-            (self.prefill_manager.runnable or self.retraction_manager.runnable)
-            and self.table_manager.available_size >= (self.config.min_free_slots_delay or 1)
+        return self.admission_changed and (
+            bool(pending and pending[0].kv.holds_kv)
+            or (
+                (self.prefill_manager.runnable or self.retraction_manager.runnable)
+                and self.table_manager.available_size >= (self.config.min_free_slots_delay or 1)
+            )
         )
 
     def _admit(self) -> None:
@@ -177,6 +187,7 @@ class CppCDBScheduler(CDBScheduler):
         unpublished = self.loop.unpublished()
         self._complete_reqs(unpublished)
         self.coda_completed = bool(unpublished)
+        self.admission_changed = False
         # Order the changes to KV and page table after the last coda.
         self.stream.wait_stream(self.model_runner.stream)
         while not self.draining_for_memory and (batch := self._schedule_prefill()) is not None:
@@ -187,6 +198,7 @@ class CppCDBScheduler(CDBScheduler):
                 self._process_loop_results(results)
                 self.loop.ack()
             self.process_batch_result(previous)
+        self.admission_changed = False
         if self.draining_for_memory or not all(
             self._supports(token.req) for token in self.core_ready_tokens
         ):
@@ -203,15 +215,18 @@ class CppCDBScheduler(CDBScheduler):
 
     def _lend_pages(self) -> None:
         """Lend all free pages to the C++ thread."""
-        pages, num_pages = self.cache_manager.free_slots, len(self.cache_manager.free_slots)
-        if (pool := self.cache_manager.version_pool) is not None:
+        cache = self.cache_manager
+        pages = cache.token_to_kv_pool_allocator.free_pages
+        num_pages = len(pages)
+        if (pool := cache.version_pool) is not None:
             num_pages = min(num_pages, pool.available_slots // pool.slots_per_token)
-        self.loop.lend(pages[:num_pages])
+        self.loop.lend(pages[:num_pages] * cache.page_size)
 
     def _return_pages(self) -> None:
         """Take back the pages that the C++ thread has not used."""
         used = self.loop.return_pages()
-        self.cache_manager.free_slots = self.cache_manager.free_slots[used:]
+        allocator = self.cache_manager.token_to_kv_pool_allocator
+        allocator.free_pages = allocator.free_pages[used:]
         if (pool := self.cache_manager.version_pool) is not None:
             pool.available_slots -= used * pool.slots_per_token
 
@@ -269,6 +284,21 @@ class CppCDBScheduler(CDBScheduler):
 
     def _complete_reqs(self, tokens: Sequence[LoopToken | LoopResult]) -> None:
         """Account for the tokens of a coda, their unused KV versions, and the KV of successors."""
+        if tokens:
+            ratio_before = self.new_token_ratio
+            self.new_token_ratio_tracker.decay_step()
+            if (
+                self.new_token_ratio != ratio_before
+                or self.cache_manager.page_size > 1
+                or any(
+                    req.sampling_params.ignore_eos
+                    for req in (
+                        *self.prefill_manager.pending_list,
+                        *self.retraction_manager.retracted_queue,
+                    )
+                )
+            ):
+                self.admission_changed = True
         page_size, pool = self.cache_manager.page_size, self.cache_manager.version_pool
         reqs = [self.loop_reqs[token.uid] for token in tokens]
         for req, token in zip(reqs, tokens):
@@ -309,11 +339,13 @@ class CppCDBScheduler(CDBScheduler):
         if isinstance(msg, AbortReq) and self.loop_active:
             self._stop_loop()
         super()._process_one_msg(msg)
+        self.admission_changed = True
         if self.loop_active:
             self._request_admission()
 
     def _free_req_resources(self, req: Req) -> None:
         self.kv_freed = True
+        self.admission_changed = True
         if self.loop_active:
             self.loop.drop(req.uid)
             self.loop_reqs.pop(req.uid, None)

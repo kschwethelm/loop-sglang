@@ -155,7 +155,9 @@ class LastExitedKVCache(BaseKVCachePool):
             ordinal = (
                 layer - core_start
                 if self.is_core_layer(layer)
-                else layer if layer < core_start else layer - num_core_layers
+                else layer
+                if layer < core_start
+                else layer - num_core_layers
             )
             group, lane = divmod(ordinal, self.layers_per_slot)
             self.layer_groups.append(group)

@@ -22,9 +22,9 @@ def tensor_model_parallel_all_gather(input_: torch.Tensor, dim: int = -1) -> tor
     # Bypass the function if we are using only 1 GPU.
     if world_size == 1:
         return input_
-    assert (
-        -input_.dim() <= dim < input_.dim()
-    ), f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
+    assert -input_.dim() <= dim < input_.dim(), (
+        f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
+    )
     if dim < 0:
         # Convert negative dim to positive.
         dim += input_.dim()

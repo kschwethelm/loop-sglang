@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import time
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict
-from typing import Any, AsyncIterator, List, Literal, Tuple
+from http import HTTPStatus
+from typing import Any, AsyncIterator, List, Literal, NamedTuple
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from prompt_toolkit import PromptSession, print_formatted_text
 from prompt_toolkit.completion import WordCompleter
@@ -20,21 +21,32 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StrictStr,
-    field_validator,
     model_validator,
 )
 
 from loopsgl.core import SamplingParams
+from loopsgl.entrypoints.openai.protocol import (
+    ChatCompletionMessageGenericParam,
+    ChatCompletionMessageParam,
+    ChatCompletionMessageUserParam,
+    ChatCompletionRequest,
+    CompletionRequest,
+    ErrorResponse,
+    FunctionResponse,
+    ModelCard,
+    ModelList,
+    ToolCall,
+)
+from loopsgl.entrypoints.openai.serving_chat import OpenAIServingChat
+from loopsgl.entrypoints.openai.serving_completions import OpenAIServingCompletion
 from loopsgl.env import ENV
 from loopsgl.managers.io_struct import (
     FlushCacheReqInput,
     GenerateReqInput,
     GetInternalStateReq,
-    StrOutput,
 )
 from loopsgl.managers.tokenizer_manager import TokenizerManager
 from loopsgl.server_args import ServerArgs
-from loopsgl.stopping import normalize_stops
 from loopsgl.utils import init_logger
 
 from .engine import Engine
@@ -51,23 +63,6 @@ def get_global_state() -> TokenizerManager:
     return _GLOBAL_STATE
 
 
-class StopRequest(BaseModel):
-    stop: str | List[str] | None = None
-    no_stop_trim: bool = False
-
-    @model_validator(mode="before")
-    @classmethod
-    def reject_regex_stops(cls, value: Any) -> Any:
-        if isinstance(value, dict) and "stop_regex" in value:
-            raise ValueError("stop_regex is unsupported; use literal stop strings.")
-        return value
-
-    @field_validator("stop")
-    @classmethod
-    def validate_stops(cls, value: str | List[str] | None) -> List[str]:
-        return normalize_stops(value)
-
-
 class GenerateRequest(BaseModel):
     """Supported single-request SGLang native generation input."""
 
@@ -76,6 +71,7 @@ class GenerateRequest(BaseModel):
     input_ids: list[StrictInt] | None = None
     sampling_params: dict[str, Any] = Field(default_factory=dict)
     stream: StrictBool = False
+    require_reasoning: StrictBool = False
 
     @model_validator(mode="after")
     def validate_input(self) -> GenerateRequest:
@@ -86,50 +82,10 @@ class GenerateRequest(BaseModel):
         return self
 
 
-class Message(BaseModel):
-    role: Literal["system", "user", "assistant"]
-    content: str
-
-
-class OpenAICompletionRequest(StopRequest):
-    """Unified request model for OpenAI-style completions and chat-completions."""
-
-    model: str
-
-    prompt: str | None = None
-    messages: List[Message] | None = None
-    chat_template_kwargs: dict[str, Any] | None = None
-
-    max_tokens: int = 16
-    temperature: float = 1.0
-
-    top_k: int = -1
-    top_p: float = 1.0
-    n: int = 1
-    stream: bool = False
-    presence_penalty: float = 0.0
-    frequency_penalty: float = 0.0
-
-    ignore_eos: bool = False
-
-
-class ModelCard(BaseModel):
-    id: str
-    object: str = "model"
-    created: int = Field(default_factory=lambda: int(time.time()))
-    owned_by: str = "loop-sglang"
-    root: str
-
-
-class ModelList(BaseModel):
-    object: str = "list"
-    data: List[ModelCard] = Field(default_factory=list)
-
-
 async def stream_generate(
     state: TokenizerManager, uid: int, request: Request
 ) -> AsyncIterator[bytes]:
-    prompt_tokens = state.rid_to_state[uid].prompt_tokens
+    req_state = state.rid_to_state[uid]
     text = ""
     responses = state._wait_one_response(uid, request=request)
     try:
@@ -139,12 +95,7 @@ async def stream_generate(
                 text = ack.text
             result = {
                 "text": text,
-                "meta_info": {
-                    "id": str(uid),
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": ack.completion_tokens,
-                    "finish_reason": ack.finish_reason,
-                },
+                "meta_info": req_state.build_meta_info(str(uid), ack),
             }
             yield ("data: " + json.dumps(result, ensure_ascii=False) + "\n\n").encode()
         yield b"data: [DONE]\n\n"
@@ -152,37 +103,6 @@ async def stream_generate(
         yield ("data: " + json.dumps({"error": {"message": str(exc)}}) + "\n\n").encode()
     finally:
         await responses.aclose()
-
-
-async def stream_chat_completions(state: TokenizerManager, uid: int) -> AsyncIterator[bytes]:
-    first_chunk = True
-    async for ack in state._wait_one_response(uid):
-        delta = {}
-        if first_chunk:
-            delta["role"] = "assistant"
-            first_chunk = False
-        if ack.incremental_output:
-            delta["content"] = ack.incremental_output
-
-        chunk = {
-            "id": f"cmpl-{uid}",
-            "object": "text_completion.chunk",
-            "choices": [{"delta": delta, "index": 0, "finish_reason": None}],
-        }
-        yield f"data: {json.dumps(chunk)}\n\n".encode()
-
-        if ack.finished:
-            break
-
-    # send final finish_reason
-    end_chunk = {
-        "id": f"cmpl-{uid}",
-        "object": "text_completion.chunk",
-        "choices": [{"delta": {}, "index": 0, "finish_reason": "stop"}],
-    }
-    yield f"data: {json.dumps(end_chunk)}\n\n".encode()
-    yield b"data: [DONE]\n\n"
-    logger.debug("Finished streaming response for user %s", uid)
 
 
 async def stream_with_cancellation(
@@ -213,9 +133,66 @@ app = FastAPI(title="LoopSGL API Server", version="0.0.1", lifespan=lifespan)
 
 
 @app.exception_handler(ValueError)
-async def validation_exception_handler(request: Request, exc: ValueError) -> JSONResponse:
+async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
     """Return frontend request validation errors without failing a worker."""
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+# Adapted from SGLang main (commit 833eee7): python/sglang/srt/entrypoints/http_server.py.
+# Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
+# Global context: responses are FastAPI JSONResponse objects.
+# Removed features: the /v1/messages, /v1/responses and /v1/systemone error formats and the
+# chat error envelopes of custom chat encodings.
+@app.exception_handler(HTTPException)
+async def validation_exception_handler(request: Request, exc: HTTPException):
+    """Enrich HTTP exception with status code and other details."""
+    error = ErrorResponse(
+        object="error",
+        message=exc.detail,
+        type=str(exc.status_code),
+        code=exc.status_code,
+    )
+    return JSONResponse(content=error.model_dump(), status_code=exc.status_code)
+
+
+# Custom exception handlers to change validation error status codes
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):  # noqa: F811
+    """Override FastAPI's default 422 validation error with 400."""
+    exc_str = str(exc)
+    errors_str = str(exc.errors())
+
+    if errors_str and errors_str != exc_str:
+        message = f"{exc_str} {errors_str}"
+    else:
+        message = exc_str
+
+    err = ErrorResponse(
+        message=message,
+        type=HTTPStatus.BAD_REQUEST.phrase,
+        code=HTTPStatus.BAD_REQUEST.value,
+    )
+
+    return JSONResponse(
+        status_code=400,
+        content=err.model_dump(),
+    )
+
+
+async def validate_json_request(raw_request: Request):
+    """Validate that the request content-type is application/json."""
+    content_type = raw_request.headers.get("content-type", "").lower()
+    media_type = content_type.split(";", maxsplit=1)[0]
+    if media_type != "application/json":
+        raise RequestValidationError(
+            errors=[
+                {
+                    "loc": ["header", "content-type"],
+                    "msg": "Unsupported Media Type: Only 'application/json' is allowed",
+                    "type": "value_error",
+                }
+            ]
+        )
 
 
 @app.post("/generate", response_model=None)
@@ -231,7 +208,13 @@ async def generate(req: GenerateRequest, request: Request) -> JSONResponse | Str
         raise ValueError(f"Unsupported sampling parameters: {exc}") from exc
     uid = state.new_request()
     await state.send_request(
-        GenerateReqInput(uid=uid, text=req.text, input_ids=req.input_ids, sampling_params=params)
+        GenerateReqInput(
+            uid=uid,
+            text=req.text,
+            input_ids=req.input_ids,
+            sampling_params=params,
+            require_reasoning=req.require_reasoning,
+        )
     )
     if req.stream:
         return StreamingResponse(
@@ -239,7 +222,7 @@ async def generate(req: GenerateRequest, request: Request) -> JSONResponse | Str
             media_type="text/event-stream",
         )
 
-    prompt_tokens = state.rid_to_state[uid].prompt_tokens
+    req_state = state.rid_to_state[uid]
     responses = state._wait_one_response(uid, request=request)
     try:
         async for ack in responses:
@@ -247,12 +230,7 @@ async def generate(req: GenerateRequest, request: Request) -> JSONResponse | Str
                 return JSONResponse(
                     {
                         "text": ack.text or "",
-                        "meta_info": {
-                            "id": str(uid),
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": ack.completion_tokens,
-                            "finish_reason": ack.finish_reason,
-                        },
+                        "meta_info": req_state.build_meta_info(str(uid), ack),
                     }
                 )
     finally:
@@ -292,65 +270,21 @@ async def v1_root():
     return {"status": "ok"}
 
 
-@app.post("/v1/chat/completions")
-async def v1_completions(req: OpenAICompletionRequest, request: Request):
-    state = get_global_state()
-    if req.messages:
-        prompt = [msg.model_dump() for msg in req.messages]
-    else:
-        assert req.prompt is not None, "Either 'messages' or 'prompt' must be provided"
-        prompt = req.prompt
+##### OpenAI-compatible API endpoints #####
 
-    # TODO: support more sampling parameters
-    uid = state.new_request()
-    await state.send_request(
-        GenerateReqInput(
-            uid=uid,
-            text=prompt,
-            chat_template_kwargs=req.chat_template_kwargs,
-            sampling_params=SamplingParams(
-                ignore_eos=req.ignore_eos,
-                max_new_tokens=req.max_tokens,
-                temperature=req.temperature,
-                top_k=req.top_k,
-                top_p=req.top_p,
-                stop=req.stop,
-                no_stop_trim=req.no_stop_trim,
-            ),
-        )
+
+@app.post("/v1/completions", dependencies=[Depends(validate_json_request)])
+async def openai_v1_completions(request: CompletionRequest, raw_request: Request):
+    """OpenAI-compatible text completion endpoint."""
+    return await raw_request.app.state.openai_serving_completion.handle_request(
+        request, raw_request
     )
 
-    if req.stream:
-        return StreamingResponse(
-            stream_with_cancellation(state, stream_chat_completions(state, uid), request, uid),
-            media_type="text/event-stream",
-        )
 
-    # Non-streaming: collect all chunks and return a single JSON response
-    full_content = ""
-    async for ack in state._wait_one_response(uid, request=request):
-        full_content += ack.incremental_output
-        if ack.finished:
-            break
-
-    return {
-        "id": f"chatcmpl-{uid}",
-        "object": "chat.completion",
-        "created": int(time.time()),
-        "model": req.model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": full_content},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        },
-    }
+@app.post("/v1/chat/completions", dependencies=[Depends(validate_json_request)])
+async def openai_v1_chat_completions(request: ChatCompletionRequest, raw_request: Request):
+    """OpenAI-compatible chat completion endpoint."""
+    return await raw_request.app.state.openai_serving_chat.handle_request(request, raw_request)
 
 
 @app.get("/v1/models")
@@ -361,40 +295,88 @@ async def available_models():
     )
 
 
-async def shell_completion(req: OpenAICompletionRequest) -> AsyncIterator[StrOutput]:
-    """Stream text and loop counts directly to the interactive terminal."""
-    state = get_global_state()
-    assert req.messages is not None, "Shell completion only supports chat-completions"
-    prompt = [msg.model_dump() for msg in req.messages]
+class ShellServingChat(OpenAIServingChat):
+    """Chat handler that also keeps the raw output and its loop steps for the shell."""
 
-    # TODO: support more sampling parameters
-    uid = state.new_request()
-    await state.send_request(
-        GenerateReqInput(
-            uid=uid,
-            text=prompt,
-            chat_template_kwargs=req.chat_template_kwargs,
-            sampling_params=SamplingParams(
-                ignore_eos=req.ignore_eos,
-                max_new_tokens=req.max_tokens,
-                temperature=req.temperature,
-                top_k=req.top_k,
-                top_p=req.top_p,
-                stop=req.stop,
-                no_stop_trim=req.no_stop_trim,
-                return_loop_steps=True,
-            ),
-        )
-    )
+    def __init__(self, tokenizer_manager: TokenizerManager) -> None:
+        super().__init__(tokenizer_manager)
+        self.output_text = ""
+        self.output_loop_steps: list[int | None] = []
 
-    finished = False
-    try:
-        async for reply in state._wait_one_response(uid):
-            finished = reply.finished
-            yield reply
-    finally:
-        if not finished and not state.closed:
-            await state.abort_request(uid)
+    async def _generate_request(
+        self, adapted_request: GenerateReqInput, raw_request: Request | None
+    ) -> AsyncIterator[dict[str, Any]]:
+        # Closing the inner generator runs its cleanup, which aborts an unfinished request.
+        async with aclosing(super()._generate_request(adapted_request, raw_request)) as contents:
+            async for content in contents:
+                text = content["text"]
+                steps = content["meta_info"].get("loop_steps")
+                self.output_text += text
+                self.output_loop_steps.extend([None] * len(text) if steps is None else steps)
+                yield content
+
+
+class ShellDelta(NamedTuple):
+    """One piece of a streamed chat turn as the interactive terminal shows it."""
+
+    kind: Literal["content", "reasoning_content", "tool_call"]
+    text: str
+    loop_steps: list[int | None] | None = None
+    tool_call: dict[str, Any] | None = None
+
+
+async def shell_completion(
+    serving_chat: ShellServingChat, req: ChatCompletionRequest
+) -> AsyncIterator[ShellDelta]:
+    """Stream one chat turn through the chat handler for the interactive terminal.
+
+    The parsers drop tags and whitespace from the raw output, so the loop steps of each
+    content or reasoning piece are those of its next occurrence in the raw output.
+    """
+    error = serving_chat._validate_request(req)
+    if error:
+        raise ValueError(error)
+    adapted_request, req = serving_chat._convert_to_internal_request(req)
+    adapted_request.sampling_params.return_loop_steps = True
+    serving_chat.output_text, serving_chat.output_loop_steps = "", []
+
+    if not (serving_chat.reasoning_parser and req.separate_reasoning):
+        # Without a reasoning parser, show the thinking block that the prompt opened.
+        tokenizer = serving_chat.tokenizer_manager.tokenizer
+        prompt_tail = tokenizer.decode(adapted_request.input_ids[-8:])
+        _, opening_tag, suffix = prompt_tail.rpartition("<think>")
+        if opening_tag and not suffix.strip():
+            yield ShellDelta("content", opening_tag + suffix)
+
+    cursor = 0
+    # Closing the stream aborts the request when the turn ends early.
+    async with aclosing(serving_chat._generate_chat_stream(adapted_request, req, None)) as stream:
+        async for chunk in stream:
+            payload = chunk.removeprefix("data: ").strip()
+            if payload == "[DONE]":
+                break
+            data = json.loads(payload)
+            if "error" in data:
+                raise ValueError(data["error"]["message"])
+            for choice in data["choices"]:
+                delta = choice["delta"]
+                for kind in ("reasoning_content", "content"):
+                    text = delta.get(kind)
+                    if not text:
+                        continue
+                    steps = None
+                    start = serving_chat.output_text.find(text, cursor)
+                    if start >= 0:
+                        cursor = start + len(text)
+                        steps = serving_chat.output_loop_steps[start:cursor]
+                    yield ShellDelta(kind, text, steps)
+                for tool_call in delta.get("tool_calls") or []:
+                    function = tool_call["function"]
+                    name = function.get("name")
+                    header = f"\n[tool call: {name}] " if name else ""
+                    yield ShellDelta(
+                        "tool_call", header + function["arguments"], tool_call=tool_call
+                    )
 
 
 async def shell() -> None:
@@ -402,7 +384,9 @@ async def shell() -> None:
     completer = WordCompleter(commands)
     session = PromptSession("$ ", completer=completer)
     colors_enabled = "NO_COLOR" not in os.environ
-    model_config = get_global_state().server_args.model_config
+    state = get_global_state()
+    serving_chat = ShellServingChat(state)
+    model_config = state.server_args.model_config
     # Each reply's first token reports the prompt depth, which shared KV allows above the decode depth.
     max_steps = max(model_config.loop_steps, model_config.prefill_loop_steps)
 
@@ -410,7 +394,7 @@ async def shell() -> None:
         if colors_enabled:
             print_formatted_text(loop_step_legend(max_steps))
             print("Use /colors to toggle colors.")
-        history: List[Tuple[str, str]] = []
+        history: List[ChatCompletionMessageParam] = []
         while True:
             cmd = (await session.prompt_async()).strip()
             if cmd == "":
@@ -430,38 +414,66 @@ async def shell() -> None:
                     continue
                 print(f"Unknown command: {cmd}. Available commands: {', '.join(commands)}")
                 continue
-            history_messages: List[Message] = []
-            for user_msg, assistant_msg in history:
-                history_messages.append(Message(role="user", content=user_msg))
-                history_messages.append(Message(role="assistant", content=assistant_msg))
-            # send to server
-            req = OpenAICompletionRequest(
-                model="",
-                messages=history_messages + [Message(role="user", content=cmd)],
+            user_message = ChatCompletionMessageUserParam(role="user", content=cmd)
+            req = ChatCompletionRequest(
+                messages=history + [user_message],
                 max_tokens=ENV.SHELL_MAX_TOKENS.value,
                 top_k=ENV.SHELL_TOP_K.value,
                 top_p=ENV.SHELL_TOP_P.value,
                 temperature=ENV.SHELL_TEMPERATURE.value,
                 stream=True,
             )
-            cur_msg = ""
             formatter = ShellOutputFormatter(max_steps)
-            async for reply in shell_completion(req):
-                cur_msg += reply.incremental_output
+
+            def show(text: str, steps: list[int | None] | None, finished: bool = False) -> None:
                 if colors_enabled:
                     print_formatted_text(
-                        formatter.feed(
-                            reply.incremental_output,
-                            reply.incremental_loop_steps,
-                            finished=reply.finished,
-                        ),
-                        end="",
-                        flush=True,
+                        formatter.feed(text, steps, finished=finished), end="", flush=True
                     )
                 else:
-                    print(reply.incremental_output, end="", flush=True)
+                    print(text, end="", flush=True)
+
+            parts = {"content": "", "reasoning_content": ""}
+            tool_calls: dict[int, ToolCall] = {}
+            in_reasoning = False
+            try:
+                async with aclosing(shell_completion(serving_chat, req)) as deltas:
+                    async for delta in deltas:
+                        if delta.kind == "reasoning_content" and not in_reasoning:
+                            show("<think>", None)
+                            in_reasoning = True
+                        elif delta.kind != "reasoning_content" and in_reasoning:
+                            show("</think>", None)
+                            in_reasoning = False
+                        if delta.tool_call is not None:
+                            index = delta.tool_call["index"]
+                            function = delta.tool_call["function"]
+                            if index not in tool_calls:
+                                tool_calls[index] = ToolCall(
+                                    id=delta.tool_call.get("id"),
+                                    index=index,
+                                    function=FunctionResponse(
+                                        name=function.get("name"), arguments=""
+                                    ),
+                                )
+                            tool_calls[index].function.arguments += function["arguments"]
+                        else:
+                            parts[delta.kind] += delta.text
+                        show(delta.text, delta.loop_steps)
+            except ValueError as exc:
+                print_formatted_text(f"\nError: {exc}", flush=True)
+                continue
+            show("", None, finished=True)
             print("", flush=True)
-            history.append((cmd, cur_msg))
+            history.append(user_message)
+            history.append(
+                ChatCompletionMessageGenericParam(
+                    role="assistant",
+                    content=parts["content"],
+                    reasoning_content=parts["reasoning_content"] or None,
+                    tool_calls=list(tool_calls.values()) or None,
+                )
+            )
     except EOFError:
         # user pressed Ctrl-D
         pass
@@ -493,6 +505,10 @@ def _setup_and_run_http_server(
 
     assert _GLOBAL_STATE is None, "Global state is already initialized"
     _GLOBAL_STATE = tokenizer_manager
+
+    # Initialize OpenAI serving handlers
+    app.state.openai_serving_completion = OpenAIServingCompletion(tokenizer_manager)
+    app.state.openai_serving_chat = OpenAIServingChat(tokenizer_manager)
 
     logger.info(f"API server is ready to serve on {host}:{port}")
     if not run_shell:

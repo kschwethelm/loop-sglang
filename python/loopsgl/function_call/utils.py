@@ -1,0 +1,489 @@
+# Adapted from SGLang main (commit 833eee7): python/sglang/srt/function_call/utils.py.
+# Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
+# Removed features: partial-JSON streaming helpers, structural-tag and JSON-schema constraint
+# builders, and helpers that only unported detectors use.
+
+import ast
+import json
+import logging
+import math
+import threading
+import warnings
+from copy import deepcopy
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import unquote
+
+from jsonschema import Draft202012Validator
+from referencing import Registry
+
+logger = logging.getLogger(__name__)
+
+_STANDARD_JSON_SCHEMA_TYPES = {
+    "null",
+    "boolean",
+    "object",
+    "array",
+    "number",
+    "string",
+    "integer",
+}
+
+# Non-standard ``type`` values commonly emitted by DB/ORM-driven tool-schema
+# generators. Mapped to the closest JSON Schema 2020-12 primitive so that
+# ``Draft202012Validator.check_schema`` does not reject an otherwise-usable
+# tool definition.
+_JSON_SCHEMA_TYPE_ALIASES: Dict[str, str] = {
+    "str": "string",
+    "text": "string",
+    "varchar": "string",
+    "char": "string",
+    "enum": "string",
+    "uuid": "string",
+    "date": "string",
+    "datetime": "string",
+    "time": "string",
+    "timestamp": "string",
+    "binary": "string",
+    "blob": "string",
+    "bytea": "string",
+    "bytes": "string",
+    "varbinary": "string",
+    "bool": "boolean",
+    "bigint": "integer",
+    "smallint": "integer",
+    "tinyint": "integer",
+    "double": "number",
+    "decimal": "number",
+    "real": "number",
+    "numeric": "number",
+    "arr": "array",
+    "tuple": "array",
+    "set": "array",
+    "map": "object",
+}
+
+# Prefix-based matching so that parameterised names like ``int32`` /
+# ``float64`` / ``list[str]`` / ``dict[str, int]`` resolve. A prefix only
+# matches when it spans the entire token or is followed by a non-identifier
+# char, so "int" does not swallow "internal" and "list" does not swallow
+# "list_price".
+_PREFIX_BOUNDARY_CHARS = frozenset("0123456789[<( \t")
+_PREFIX_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("int", "uint", "long", "short", "unsigned"), "integer"),
+    (("num", "float"), "number"),
+    (("list",), "array"),
+    (("dict",), "object"),
+)
+
+
+def _matches_type_prefix(base: str, prefixes: Tuple[str, ...]) -> bool:
+    for p in prefixes:
+        if base == p:
+            return True
+        if len(base) > len(p) and base.startswith(p) and base[len(p)] in _PREFIX_BOUNDARY_CHARS:
+            return True
+    return False
+
+
+def _normalize_single_type(raw: Any) -> Any:
+    if not isinstance(raw, str):
+        return raw
+    if raw in _STANDARD_JSON_SCHEMA_TYPES:
+        return raw
+    # ``split("(", 1)[0]`` strips parenthesized params like ``varchar(255)``
+    # or ``decimal(10,2)`` without the overhead of a regex per call.
+    base = raw.split("(", 1)[0].strip().lower()
+    if base in _STANDARD_JSON_SCHEMA_TYPES:
+        return base
+    mapped = _JSON_SCHEMA_TYPE_ALIASES.get(base)
+    if mapped is not None:
+        return mapped
+    for prefixes, target in _PREFIX_RULES:
+        if _matches_type_prefix(base, prefixes):
+            return target
+    return raw
+
+
+def _normalize_type_list(raw_items: List[Any]) -> List[Any]:
+    normalized_items: List[Any] = []
+    for item in raw_items:
+        normalized_item = _normalize_single_type(item)
+        if normalized_item not in normalized_items:
+            normalized_items.append(normalized_item)
+    return normalized_items
+
+
+# Identifier keywords name a schema and never constrain an instance. The draft
+# 2020-12 metaschema does constrain their form: ``$id`` may not carry a
+# non-empty fragment, which the draft-07 plain-name style (``"$id": "#foo"``)
+# does. Dropping them before ``check_schema`` accepts such schemas without
+# changing which instances validate.
+_SCHEMA_IDENTIFIER_KEYWORDS = ("$id", "$anchor", "$dynamicAnchor")
+
+
+def without_schema_identifiers(schema: Any) -> Any:
+    """Return a copy of a JSON Schema without identifier keywords, for metaschema checks."""
+    if isinstance(schema, dict):
+        return {
+            key: without_schema_identifiers(value)
+            for key, value in schema.items()
+            if key not in _SCHEMA_IDENTIFIER_KEYWORDS
+        }
+    if isinstance(schema, list):
+        return [without_schema_identifiers(item) for item in schema]
+    return schema
+
+
+def normalize_json_schema_types(schema: Any) -> None:
+    """
+    Walk a JSON Schema in place and rewrite non-standard ``"type"`` values
+    (e.g. ``"varchar"``, ``"enum"``, ``"int"``) to their standard JSON Schema
+    equivalents.
+
+    Acts as a compatibility layer for tool ``parameters`` schemas exported
+    from database / ORM tooling, which often uses DB type names rather than
+    JSON Schema types. Unknown types are left untouched so that downstream
+    validation can still surface genuine errors.
+
+    Mutates the input dict in place; the rewritten schema is also what gets
+    rendered into the model prompt, so e.g. a user-supplied ``"varchar"``
+    reaches the model as ``"string"``. ``$ref`` values are not resolved;
+    callers pass tree-shaped schemas (HTTP JSON input is always a tree).
+    """
+    if isinstance(schema, list):
+        for item in schema:
+            normalize_json_schema_types(item)
+        return
+    if not isinstance(schema, dict):
+        return
+
+    if "type" in schema:
+        t = schema["type"]
+        if isinstance(t, str):
+            schema["type"] = _normalize_single_type(t)
+        elif isinstance(t, list):
+            schema["type"] = _normalize_type_list(t)
+
+    for key in (
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+    ):
+        nested = schema.get(key)
+        if isinstance(nested, dict):
+            for v in nested.values():
+                normalize_json_schema_types(v)
+
+    for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+        nested = schema.get(key)
+        if isinstance(nested, list):
+            for v in nested:
+                normalize_json_schema_types(v)
+
+    for key in (
+        "items",
+        "additionalProperties",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contains",
+        "propertyNames",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    ):
+        if key in schema:
+            normalize_json_schema_types(schema[key])
+
+
+# Only schema-bearing keywords hold subschemas; instance data such as
+# ``default`` or ``examples`` must never be read as definitions.
+_SUBSCHEMA_MAP_KEYWORDS = ("properties", "patternProperties", "dependentSchemas")
+_SUBSCHEMA_KEYWORDS = (
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "prefixItems",
+    "items",
+    "additionalProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contains",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+)
+
+
+def _iter_subschemas(node: dict, *, with_definitions: bool) -> Iterable[Any]:
+    map_keywords = _SUBSCHEMA_MAP_KEYWORDS
+    if with_definitions:
+        map_keywords += ("$defs", "definitions")
+    for key in map_keywords:
+        nested = node.get(key)
+        if isinstance(nested, dict):
+            yield from nested.values()
+    for key in _SUBSCHEMA_KEYWORDS:
+        value = node.get(key)
+        if isinstance(value, list):
+            yield from value
+        elif value is not None:
+            yield value
+
+
+def _resolve_json_pointer(node: Any, parts: List[str]) -> Any:
+    for part in parts:
+        if isinstance(node, dict):
+            node = node.get(part)
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node
+
+
+def _reachable_definitions(schema: dict, collected: Dict[str, Dict[str, Any]]) -> Dict[str, set]:
+    reached: Dict[str, set] = {key: set() for key in collected}
+    visited = set()
+    pending = [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+            continue
+        if not isinstance(node, dict) or id(node) in visited:
+            continue
+        visited.add(id(node))
+        pending.extend(_iter_subschemas(node, with_definitions=False))
+        ref = node.get("$ref")
+        if not (isinstance(ref, str) and ref.startswith("#/")):
+            continue
+        parts = [part.replace("~1", "/").replace("~0", "~") for part in unquote(ref[2:]).split("/")]
+        definitions = collected.get(parts[0], {})
+        if len(parts) > 1 and parts[1] in definitions:
+            reached[parts[0]].add(parts[1])
+            pending.append(_resolve_json_pointer(definitions[parts[1]], parts[2:]))
+        else:
+            pending.append(_resolve_json_pointer(schema, parts))
+    return reached
+
+
+def hoist_json_schema_defs(schema: Any) -> None:
+    """Give root-relative ``$ref`` targets a root to resolve against when an
+    embedded sub-schema (e.g. Pydantic ``model_json_schema()``) buried them."""
+    if not isinstance(schema, dict):
+        return
+    keys = [key for key in ("$defs", "definitions") if key not in schema]
+    if not keys:
+        return
+    collected: Dict[str, Dict[str, Any]] = {key: {} for key in keys}
+
+    def collect(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return True
+        if node is not schema and ("$id" in node or "id" in node):
+            return False
+        for key in keys:
+            nested = node.get(key)
+            if isinstance(nested, dict):
+                for name, definition in nested.items():
+                    if name in collected[key] and collected[key][name] != definition:
+                        return False
+                    collected[key][name] = definition
+        return all(collect(child) for child in _iter_subschemas(node, with_definitions=True))
+
+    if not collect(schema):
+        return
+    # Unreached definitions stay nested: promoted, they would collide with other
+    # tools' same-named definitions in the required-choice merge.
+    reached = _reachable_definitions(schema, collected)
+    for key in keys:
+        needed = {
+            name: definition for name, definition in collected[key].items() if name in reached[key]
+        }
+        if needed:
+            schema[key] = deepcopy(needed)
+
+
+# ``warnings.catch_warnings`` mutates the *process-global* warning filters and
+# is therefore not thread-safe (CPython docs). Tool-call parsing runs on the
+# request path and may execute concurrently, so the enter/eval/restore window
+# is serialized. These helpers are microsecond-cheap; the lock has no perf impact.
+_safe_ast_lock = threading.Lock()
+
+
+def _run_ast_quiet(fn, *args):
+    """Run an ``ast`` function with invalid-escape warnings suppressed.
+
+    CPython parses invalid escapes (e.g. ``"\\d+"``) with the backslash kept
+    and only emits a warning, so the parsed value is already correct.
+    Promoting the warning to an error would drop otherwise-valid tool calls.
+
+    Holds ``_safe_ast_lock`` because ``catch_warnings`` touches global state."""
+    with _safe_ast_lock, warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=SyntaxWarning)
+        warnings.filterwarnings("ignore", category=DeprecationWarning)
+        return fn(*args)
+
+
+def safe_literal_eval(value: str) -> Any:
+    return _run_ast_quiet(ast.literal_eval, value)
+
+
+def get_schema_properties(schema: Any) -> Dict[str, Any]:
+    """Top-level ``properties`` of a tool ``parameters`` schema, descending
+    into ``anyOf``/``oneOf``/``allOf`` branches when the top level declares
+    none (legal JSON Schema, e.g. discriminated-union arguments)."""
+    if not isinstance(schema, dict):
+        return {}
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        return properties
+    merged: Dict[str, Any] = {}
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            for branch in branches:
+                for key, value in get_schema_properties(branch).items():
+                    merged.setdefault(key, value)
+    return merged
+
+
+def _enum_value_types(values: list) -> Iterable[str]:
+    for value in values:
+        if value is None:
+            yield "null"
+        elif isinstance(value, bool):
+            yield "boolean"
+        elif isinstance(value, int):
+            yield "integer"
+        elif isinstance(value, float):
+            yield "number"
+        elif isinstance(value, str):
+            yield "string"
+        elif isinstance(value, list):
+            yield "array"
+        elif isinstance(value, dict):
+            yield "object"
+
+
+def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
+    """
+    Infer the primary type of a parameter from JSON Schema.
+
+    Supports complex JSON Schema structures including:
+    - Direct type field (including type arrays)
+    - anyOf/oneOf: parameter can be any of multiple types
+    - enum: parameter must be one of enum values
+    - allOf: parameter must satisfy all type definitions
+    - properties: inferred as object type
+    - items: inferred as array type
+
+    Args:
+        schema: JSON Schema definition
+
+    Returns:
+        Inferred type ('string', 'number', 'object', 'array', etc.) or None
+    """
+    if not isinstance(schema, dict):
+        return None
+
+    # Priority 1: Direct type field (including type arrays)
+    if "type" in schema:
+        type_value = schema["type"]
+        if isinstance(type_value, str):
+            return type_value
+        elif isinstance(type_value, list) and type_value:
+            # Handle type arrays: return first non-null type
+            non_null_types = [t for t in type_value if t != "null"]
+            if non_null_types:
+                return non_null_types[0]
+            return "string"  # If only null, default to string
+
+    # Priority 2: Handle anyOf/oneOf
+    if "anyOf" in schema or "oneOf" in schema:
+        schemas = schema.get("anyOf") or schema.get("oneOf")
+        types = []
+
+        if isinstance(schemas, list):
+            for sub_schema in schemas:
+                inferred_type = infer_type_from_json_schema(sub_schema)
+                if inferred_type:
+                    types.append(inferred_type)
+
+            if types:
+                # If all types are the same, return unified type
+                if len(set(types)) == 1:
+                    return types[0]
+                # If it's an optional type, return original type.
+                if len(set(types)) == 2 and "null" in types:
+                    return [t for t in types if t != "null"][0]
+                # When types differ, prioritize string (safest)
+                if "string" in types:
+                    return "string"
+                # Otherwise return first type
+                return types[0]
+
+    # Priority 3: Handle enum (infer type from enum values)
+    enum = schema.get("enum")
+    if isinstance(enum, list):
+        enum_types = set(_enum_value_types(enum))
+        return enum_types.pop() if len(enum_types) == 1 else "string"
+
+    # Priority 4: Handle allOf (must satisfy all types)
+    if "allOf" in schema and isinstance(schema["allOf"], list):
+        schemas = schema["allOf"]
+        for sub_schema in schemas:
+            inferred_type = infer_type_from_json_schema(sub_schema)
+            if inferred_type and inferred_type != "string":
+                return inferred_type
+        return "string"
+
+    # Priority 5: Infer object type
+    if "properties" in schema:
+        return "object"
+
+    # Priority 6: Infer array type
+    if "items" in schema:
+        return "array"
+
+    return None
+
+
+def _parse_finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
+def convert_string_union_value(value: str, schema: Any, root_schema: Optional[dict] = None) -> Any:
+    """Decode a string-typed ``anyOf``/``oneOf`` value to its object/array when it
+    validates against ``schema``; local ``$ref``s resolve against ``root_schema``."""
+    if not (
+        isinstance(schema, dict)
+        and ("anyOf" in schema or "oneOf" in schema)
+        and value.lstrip().startswith(("{", "["))
+    ):
+        return value
+    try:
+        decoded = json.loads(
+            value,
+            parse_constant=_parse_finite_float,
+            parse_float=_parse_finite_float,
+        )
+        if isinstance(decoded, (dict, list)) and Draft202012Validator(
+            root_schema if root_schema is not None else schema,
+            registry=Registry(),
+        ).evolve(schema=schema).is_valid(decoded):
+            return decoded
+    except Exception as exc:
+        logger.debug(
+            "Structured union conversion failed (%s); preserving the original string.",
+            type(exc).__name__,
+        )
+    return value

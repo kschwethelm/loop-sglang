@@ -135,6 +135,8 @@ class LoopSGLangLM(TemplateLM):
         torch.manual_seed(torch_seed)
         self.tokenizer = self.model.tokenizer
         self._max_length = self.model.max_seq_len
+        # The server rejects longer prompts; it keeps SGLang's margin below the context length.
+        self._max_input_len = self.model.tokenizer_manager.max_req_input_len
         self._max_gen_toks = max_gen_toks
         self.add_bos_token = add_bos_token or "gemma" in pretrained.lower()
         self.think_end_token = think_end_token
@@ -197,13 +199,18 @@ class LoopSGLangLM(TemplateLM):
         add_generation_prompt: bool = True,
         chat_template_kwargs: Dict[str, Any] | None = None,
     ) -> str:
-        merged_kwargs = dict(self.chat_template_args)
+        # The engine takes text or token IDs; chat rendering happens here, as in lm-eval's
+        # SGLang model, with server defaults under adapter args under per-call kwargs.
+        template_kwargs = dict(self.model.server_args.default_chat_template_kwargs or {})
+        template_kwargs.update(self.chat_template_args)
         if chat_template_kwargs is not None:
-            merged_kwargs.update(chat_template_kwargs)
-        return self.model.tokenizer_manager.apply_chat_template(
+            template_kwargs.update(chat_template_kwargs)
+        template_kwargs.setdefault("continue_final_message", not add_generation_prompt)
+        return self.tokenizer.apply_chat_template(
             chat_history,
+            tokenize=False,
             add_generation_prompt=add_generation_prompt,
-            chat_template_kwargs=merged_kwargs or None,
+            **template_kwargs,
         )
 
     def set_cache_hook(self, cache_hook: CacheHook) -> None:
@@ -344,7 +351,7 @@ class LoopSGLangLM(TemplateLM):
             max_gen_toks = kwargs.pop("max_gen_toks", self.max_gen_toks)
             if not isinstance(max_gen_toks, int) or not 0 < max_gen_toks < self.max_length:
                 raise ValueError("max_gen_toks must be positive and below max_length.")
-            max_ctx_len = self.max_length - max_gen_toks
+            max_ctx_len = min(self.max_length - max_gen_toks, self._max_input_len)
             inputs.append(tokens[-max_ctx_len:] or [self.prefix_token_id])
             stop_sequences.append(until)
             if kwargs.pop("spaces_between_special_tokens", False):
@@ -532,7 +539,13 @@ class LoopSGLangLM(TemplateLM):
                     if not continuation:
                         continue
                     reserve = len(continuation) + (0 if forcing else 1)
-                    available = self.max_length - reserve
+                    if self.score_first_token_in_decode:
+                        input_room = self._max_input_len + 1
+                    elif forcing:
+                        input_room = self._max_input_len
+                    else:
+                        input_room = self._max_input_len - len(continuation)
+                    available = min(self.max_length - reserve, input_room)
                     if available < 1:
                         raise ValueError(
                             "Continuation leaves no room for a conditioning token and the scoring budget."

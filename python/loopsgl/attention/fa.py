@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, List, Tuple
 import torch
 
 from loopsgl.core import ForwardBatch, get_global_ctx
+from loopsgl.kvcache.swa_memory_pool import SWAKVPool
 from loopsgl.utils import init_logger, is_sm100_supported
 
 from .base import BaseAttnBackend, BaseAttnMetadata
@@ -36,6 +37,9 @@ class FAMetadata(BaseAttnMetadata):
     core_out_loc: torch.Tensor | None = None
     fixed_page_table: torch.Tensor | None = None
     fixed_out_loc: torch.Tensor | None = None
+    # Hybrid SWA memory: the page table and write locations of sliding-window layers.
+    swa_page_table: torch.Tensor | None = None
+    swa_out_loc: torch.Tensor | None = None
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q[1 : 1 + bs] - 1
@@ -61,6 +65,13 @@ class FlashAttentionBackend(BaseAttnBackend):
         self.fixed_eager_out: torch.Tensor | None = None
         self.fixed_capture_table: torch.Tensor | None = None
         self.fixed_capture_out: torch.Tensor | None = None
+        # Sliding-window layers read a separate pool through translated locations.
+        self.swa_kv_pool = self.kvcache if isinstance(self.kvcache, SWAKVPool) else None
+        self.use_sliding_window_kv_pool = self.swa_kv_pool is not None
+        self.swa_eager_table: torch.Tensor | None = None
+        self.swa_eager_out: torch.Tensor | None = None
+        self.swa_capture_table: torch.Tensor | None = None
+        self.swa_capture_out: torch.Tensor | None = None
         self.scale = config.head_dim**-0.5
         self.version = 4 if is_sm100_supported() else 3
         logger.info_rank0(f"Using FlashAttention backend: FA{self.version}")
@@ -85,6 +96,9 @@ class FlashAttentionBackend(BaseAttnBackend):
             assert locations is not None and tables is not None
             group = self.kvcache.layer_groups[layer_id]
             out_loc, page_table = locations[group], tables[group]
+        elif self.swa_kv_pool is not None and self.swa_kv_pool.is_swa_layer(layer_id):
+            assert metadata.swa_page_table is not None and metadata.swa_out_loc is not None
+            out_loc, page_table = metadata.swa_out_loc, metadata.swa_page_table
         self.kvcache.store_kv(k, v, out_loc, layer_id)
         return _fa_sgl_impl(
             q=q,
@@ -115,7 +129,48 @@ class FlashAttentionBackend(BaseAttnBackend):
             depths,
         )
 
+    def _attach_swa_buffers(self, batch: ForwardBatch, *, capture: bool) -> None:
+        """Translate the full page table and write locations into the SWA pool once per forward."""
+        if not self.use_sliding_window_kv_pool:
+            return
+        metadata = batch.attn_metadata
+        assert isinstance(metadata, FAMetadata)
+        bs, num_pages = metadata.page_table.shape
+        out_size = batch.out_loc.numel()
+        if capture:
+            table, out = self.swa_capture_table, self.swa_capture_out
+        else:
+            assert self.eager is not None
+            table, out = self.swa_eager_table, self.swa_eager_out
+            if table is None or table.shape != self.eager.page_table.shape:
+                table = torch.zeros_like(self.eager.page_table)
+                self.swa_eager_table = table
+            if out is None or out.numel() < out_size:
+                out = torch.zeros(
+                    1 << (out_size - 1).bit_length(), dtype=torch.int32, device=self.kvcache.device
+                )
+                self.swa_eager_out = out
+        assert table is not None and out is not None
+        metadata.swa_page_table = table[:bs, :num_pages]
+        metadata.swa_out_loc = out[:out_size]
+        if batch.is_decode and capture and self.capture is not None:
+            # Graph replay reads only the pages below the longest live sequence.
+            num_pages = (max(batch.seq_lens_cpu) + self.page_size - 1) // self.page_size
+        full_table = metadata.page_table[:, :num_pages]
+        assert isinstance(self.kvcache, SWAKVPool)
+        if self.page_size == 1:
+            swa_table = self.kvcache.translate_loc_from_full_to_swa(full_table)
+        else:
+            # page_table holds page ids; translate their first token slots.
+            swa_table = (
+                self.kvcache.translate_loc_from_full_to_swa(full_table * self.page_size)
+                // self.page_size
+            )
+        metadata.swa_page_table[:, :num_pages].copy_(swa_table)
+        metadata.swa_out_loc.copy_(self.kvcache.translate_loc_from_full_to_swa(batch.out_loc))
+
     def _attach_kv_buffers(self, batch: ForwardBatch, *, capture: bool) -> None:
+        self._attach_swa_buffers(batch, capture=capture)
         if not hasattr(self.kvcache, "slot_map"):
             return
         metadata = batch.attn_metadata
@@ -189,6 +244,11 @@ class FlashAttentionBackend(BaseAttnBackend):
         self.max_graph_bs = max_bs
         self.capture = capture
         self.capture_bs = sorted(bs_list)
+        if self.use_sliding_window_kv_pool:
+            self.swa_capture_table = torch.zeros_like(capture.page_table)
+            self.swa_capture_out = torch.zeros(
+                max_bs, dtype=torch.int32, device=self.kvcache.device
+            )
         if hasattr(self.kvcache, "slot_map"):
             for kind, groups in (
                 ("core", self.kvcache.core_groups),

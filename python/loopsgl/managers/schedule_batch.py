@@ -11,9 +11,15 @@ from typing import TYPE_CHECKING, List, Literal, Tuple
 import torch
 
 from loopsgl.core import ForwardBatch, Req
-from loopsgl.model_executor.sample import BatchSamplingArgs, make_device_tensor
+from loopsgl.env import ENV
+from loopsgl.model_executor.sample import (
+    BatchSamplingArgs,
+    make_device_tensor,
+    make_sampling_seeds,
+)
 
 if TYPE_CHECKING:
+    from loopsgl.managers.scheduler_components.cache import CacheManager
     from loopsgl.managers.scheduler_components.metrics_reporter import PrefillStats
     from loopsgl.model_executor.sample import Sampler
 
@@ -76,15 +82,28 @@ class ScheduleBatch:
         self.sampling_info = self.sampling_info.filter_batch(
             indices,
             all(req.sampling_params.is_greedy for req in self.reqs),
-            need_top_k=any(1 <= req.sampling_params.top_k != self.vocab_size for req in self.reqs),
+            need_top_k=any(1 <= req.sampling_params.top_k < self.vocab_size for req in self.reqs),
             need_top_p=any(req.sampling_params.top_p < 1.0 for req in self.reqs),
+            need_seeds=any(
+                req.sampling_params.sampling_seed is not None and not req.sampling_params.is_greedy
+                for req in self.reqs
+            ),
             cpu_indices=keep_indices,
         )
 
     def merge_batch(self, other: ScheduleBatch, vocab_size: int) -> None:
         assert self.initialized and other.initialized and self.phase == other.phase == "decode"
+        merged_reqs = self.reqs + other.reqs
         self.sampling_info = self.sampling_info.merge_batch(
-            other.sampling_info, self.size, other.size, vocab_size
+            other.sampling_info,
+            self.size,
+            other.size,
+            vocab_size,
+            sampling_seeds=(
+                make_sampling_seeds(merged_reqs, self.seq_lens.device)
+                if not all(req.sampling_params.is_greedy for req in merged_reqs)
+                else None
+            ),
         )
         self.reqs = self.reqs + other.reqs
         self.req_pool_indices = torch.cat([self.req_pool_indices, other.req_pool_indices])
@@ -106,6 +125,64 @@ class ScheduleBatch:
             seq_lens_cpu=self.seq_lens_cpu,
             extend_lens_cpu=self.extend_lens_cpu,
         )
+
+    def maybe_evict_swa(
+        self,
+        cache_manager: CacheManager,
+        *,
+        launches_before_result: bool,
+        chunked_prefill_size: int,
+    ) -> None:
+        """Free sliding-window KV that no query of this batch or an in-flight one reads."""
+        if not cache_manager.supports_swa():
+            return
+        eviction_interval = max(1, ENV.SWA_EVICTION_INTERVAL.value)
+        window = cache_manager.sliding_window_size
+        allocator = cache_manager.token_to_kv_pool_allocator
+        allocator.free_group_begin()
+        try:
+            for req in self.reqs:
+                if not self.is_prefill:
+                    # In overlap scheduler, we cannot evict swa when
+                    # req.decode_batch_idx == 0 since the prev extend batch is
+                    # still running. The host length lags one in-flight token.
+                    seqlen = req.total_len
+                    if (
+                        req.decode_batch_idx >= 1
+                        and req.kv.holds_kv
+                        and seqlen - 1 - window >= req.kv.swa_evicted_seqlen + eviction_interval
+                    ):
+                        self._evict_swa(
+                            cache_manager, req, seqlen - 1, eviction_interval=eviction_interval
+                        )
+                elif not cache_manager.supports_prefix_sharing():
+                    pre_len = req.kv.kv_committed_len
+                    if launches_before_result:
+                        # In chunked prefill case, when the second extend batch is scheduling,
+                        # the first extend batch is still running, so we cannot evict swa tokens
+                        if req.extend_batch_idx < 2:
+                            continue
+                        pre_len = (
+                            pre_len - chunked_prefill_size if chunked_prefill_size > 0 else pre_len
+                        )
+                    self._evict_swa(cache_manager, req, pre_len)
+        finally:
+            allocator.free_group_end()
+
+    @staticmethod
+    def _evict_swa(
+        cache_manager: CacheManager, req: Req, pre_len: int, *, eviction_interval: int = 1
+    ) -> None:
+        assert cache_manager.supports_swa(), "prefix cache must support swa"
+        cache_manager.retire_window(req, pre_len, eviction_interval=eviction_interval)
+
+    def count_batch_idx(self) -> None:
+        """Count this batch for each request after its allocation, as SGLang does."""
+        for req in self.reqs:
+            if self.is_prefill:
+                req.extend_batch_idx += 1
+            else:
+                req.decode_batch_idx += 1
 
     def prepare_for_decode(self) -> None:
         assert self.initialized and not self.is_prefill

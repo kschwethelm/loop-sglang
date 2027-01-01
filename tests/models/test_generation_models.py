@@ -17,7 +17,6 @@ from typing import List, Optional
 
 import pytest
 import torch
-
 from loopsgl.test.runners import (
     DEFAULT_PROMPTS,
     HFRunner,
@@ -46,7 +45,10 @@ ALL_MODELS = [
     # Loop-SGLang's error is no larger than Transformers' own float16 error.
     ModelCase("nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16", decode_tolerance=1e-1),
     # The Ouro fork's remote code decodes degenerate text from Transformers' KV cache.
-    ModelCase("KristianS7/Ouro-1.4B", trust_remote_code=True, hf_use_cache=False),
+    # Ouro's float16 decode differs from Transformers' cache-free decode by up to 0.07 on an A100.
+    ModelCase(
+        "KristianS7/Ouro-1.4B", decode_tolerance=8e-2, trust_remote_code=True, hf_use_cache=False
+    ),
 ]
 
 TORCH_DTYPES = [torch.float16]
@@ -94,6 +96,7 @@ def assert_close_logits_and_output_strs(
 
 
 @pytest.mark.cuda
+@pytest.mark.slow
 @pytest.mark.parametrize("torch_dtype", TORCH_DTYPES, ids=str)
 @pytest.mark.parametrize("model_case", ALL_MODELS, ids=lambda case: case.model_path)
 def test_all_models(model_case: ModelCase, torch_dtype: torch.dtype) -> None:

@@ -8,13 +8,13 @@ from typing import Literal
 
 import pytest
 import torch
+from loopsgl.configs import OuroConfig
 from loopsgl.core import Req, SamplingParams
 from loopsgl.distributed import DistributedInfo
+from loopsgl.managers.schedule_batch import ScheduleBatch
 from loopsgl.model_executor.config import EngineConfig
 from loopsgl.model_executor.model_runner import ModelRunner
 from loopsgl.models.looped.base import BaseLoopedModel
-from loopsgl.configs import OuroConfig
-from loopsgl.managers.schedule_batch import ScheduleBatch
 
 LoopCachePolicy = Literal["depth_indexed", "shared"]
 

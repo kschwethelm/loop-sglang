@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
@@ -13,17 +14,24 @@ from loopsgl.managers.io_struct import (
     BatchTokenizedGenerateReqInput,
     GenerateReqInput,
     LogprobOutput,
+    RequestOutputStats,
     SchedulerControlOutput,
     SchedulerControlReq,
     ScoredStrOutput,
     StrOutput,
     TokenizedGenerateReqInput,
 )
+from loopsgl.managers.utils import (
+    get_context_length_sentence,
+    get_input_length_error,
+    get_request_length_limits,
+    truncate_input_ids,
+)
 from loopsgl.utils import ZmqAsyncPullQueue, ZmqAsyncPushQueue, init_logger
 from loopsgl.utils.hf_transformers import get_tokenizer
 
 if TYPE_CHECKING:
-    from fastapi import Request
+    from fastapi import BackgroundTasks, Request
 
     from loopsgl.core import SamplingParams
     from loopsgl.server_args import ServerArgs
@@ -40,7 +48,6 @@ class ReqState(LogprobOutput):
     out_list: list[StrOutput] = field(default_factory=list)
     event: asyncio.Event = field(default_factory=asyncio.Event)
     error: Exception | None = None
-    output_prefix: str = ""
     prompt_tokens: int = 0
     return_logprob: bool = False
     top_logprobs_num: int = 0
@@ -48,6 +55,21 @@ class ReqState(LogprobOutput):
     input_ids: tuple[int, ...] = ()
     input_logprobs_received: bool = False
     score_completion_tokens: int = 0
+    # Latest received; see RequestOutputStats.
+    request_stats: RequestOutputStats = field(default_factory=RequestOutputStats)
+
+    def build_meta_info(self, rid: str, reply: StrOutput) -> dict[str, Any]:
+        """Report a reply's token counts and finish reason under SGLang's meta_info names."""
+        return {
+            "id": rid,
+            "finish_reason": reply.finish_reason,
+            "prompt_tokens": self.prompt_tokens,
+            "num_retractions": self.request_stats.retraction_count,
+            "reasoning_tokens": reply.reasoning_tokens,
+            "completion_tokens": reply.completion_tokens,
+            "cached_tokens": self.request_stats.cached_tokens,
+            "cached_tokens_details": self.request_stats.cached_tokens_details,
+        }
 
     def append_logprobs(self, reply: ScoredStrOutput) -> None:
         scores = reply.logprobs
@@ -118,7 +140,7 @@ class TokenizerManager:
     def __init__(self, server_args: ServerArgs) -> None:
         self.server_args = server_args
         self.tokenizer = get_tokenizer(server_args.model_path)
-        self.max_req_input_len = server_args.max_seq_len
+        self.set_max_req_len(server_args.max_seq_len)
         self.max_loop_depth = server_args.model_config.loop_params.loop_steps or 1
         self.min_exit_depth = 1 if server_args.cdb_config.disable_lookahead_exit else 2
         self.send_to_scheduler = ZmqAsyncPushQueue(
@@ -128,6 +150,7 @@ class TokenizerManager:
             server_args.zmq_frontend_addr, create=True, decoder=BaseReq.decoder
         )
         self.rid_to_state: dict[int, ReqState] = {}
+        self._abort_tasks: set[asyncio.Task] = set()
         self.control_futures: dict[int, asyncio.Future[SchedulerControlOutput]] = {}
         self.uid_counter = 0
         self.handle_task: asyncio.Task | None = None
@@ -135,6 +158,10 @@ class TokenizerManager:
         self.check_workers: Callable[[], None] | None = None
         self.closed = False
         self.failure: Exception | None = None
+
+    def set_max_req_len(self, max_req_len: int) -> None:
+        """Set the prompt-plus-output cap and the longest prompt, as SGLang's get_request_length_limits."""
+        self.max_req_len, self.max_req_input_len = get_request_length_limits(max_req_len)
 
     def new_request(self) -> int:
         """Allocate response state before a request can reach a worker."""
@@ -204,41 +231,13 @@ class TokenizerManager:
         except Exception as exc:
             self._fail_requests(exc)
 
-    def apply_chat_template(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        add_generation_prompt: bool = True,
-        chat_template_kwargs: dict[str, Any] | None = None,
-    ) -> str:
-        """Render chat messages with request kwargs overriding server defaults."""
-        template_kwargs = dict(self.server_args.default_chat_template_kwargs or {})
-        if chat_template_kwargs is not None:
-            template_kwargs.update(chat_template_kwargs)
-        return self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=add_generation_prompt,
-            **template_kwargs,
-        )
-
     async def _tokenize_one_request(self, obj: GenerateReqInput) -> TokenizedGenerateReqInput:
         """Prepare supplied token IDs or tokenize text before scheduler dispatch."""
         if (obj.text is None) == (obj.input_ids is None):
             raise ValueError("Specify exactly one of text and input_ids.")
         token_ids = obj.input_ids
-        output_prefix = ""
         if token_ids is None:
-            prompt = obj.text
-            if isinstance(prompt, list):
-                prompt = self.apply_chat_template(
-                    prompt, chat_template_kwargs=obj.chat_template_kwargs
-                )
-                assert isinstance(prompt, str)
-                _, opening_tag, suffix = prompt.rpartition("<think>")
-                if opening_tag and not suffix.strip():
-                    output_prefix = opening_tag + suffix
-            token_ids = self.tokenizer.encode(prompt)
+            token_ids = self.tokenizer.encode(obj.text)
         trace = obj.sampling_params.trace_decode_token_ids
         if trace is not None:
             if not isinstance(trace, list):
@@ -248,10 +247,9 @@ class TokenizerManager:
             if any(isinstance(t, bool) or not isinstance(t, int) for t in token_ids):
                 raise ValueError("Input token IDs must be integers.")
         input_ids = torch.tensor(token_ids, dtype=torch.int32, device="cpu")
-        self._validate_one_request(obj, input_ids)
+        input_ids = self._validate_one_request(obj, input_ids)
         state = self.rid_to_state.get(obj.uid)
         if state is not None:
-            state.output_prefix = output_prefix
             state.prompt_tokens = len(input_ids)
             state.return_logprob = obj.return_logprob
             state.top_logprobs_num = obj.top_logprobs_num
@@ -265,20 +263,72 @@ class TokenizerManager:
             return_logprob=obj.return_logprob,
             logprob_start_len=obj.logprob_start_len,
             top_logprobs_num=obj.top_logprobs_num,
+            # Adapted from SGLang main (commit 833eee7): _draw_filler_seeds in
+            # python/sglang/srt/managers/scheduler_components/request_receiver.py.
+            # Global context: scheduler ranks receive the raw request bytes, so the filler seed is
+            # drawn here, once for every rank. The seeded samplers hash each seed as uint64; any
+            # int64 works.
+            filler_seed=secrets.randbits(63),
+            require_reasoning=obj.require_reasoning,
         )
 
-    def _validate_one_request(self, obj: GenerateReqInput, input_ids: torch.Tensor) -> None:
-        """Validate input lengths, sampling parameters, and exit depths before admission."""
+    def _validate_one_request(self, obj: GenerateReqInput, input_ids: torch.Tensor) -> torch.Tensor:
+        """Validate input lengths, sampling parameters, and exit depths before admission.
+
+        Returns the input IDs, head-truncated with --allow-auto-truncate.
+        """
         params = obj.sampling_params
         params.normalize()
         params.verify()
         if len(input_ids) == 0:
             raise ValueError("Prompts and generation budgets must be nonempty.")
-        if len(input_ids) >= self.max_req_input_len:
-            raise ValueError("Input sequence leaves no room for generation.")
+        allow_auto_truncate = self.server_args.allow_auto_truncate
+        error_msg = get_input_length_error(len(input_ids), self.max_req_input_len)
+        if error_msg is not None:
+            if not allow_auto_truncate:
+                raise ValueError(error_msg)
+            logger.warning(
+                f"The input ({len(input_ids)} tokens) is longer than the maximum "
+                f"allowed length ({self.max_req_input_len} tokens on this "
+                "server). Truncating the input."
+            )
+            input_ids = truncate_input_ids(input_ids, max_len=self.max_req_input_len)
+
+        # Scoring, forced decoding and exit replay need their exact output budget,
+        # so --allow-auto-truncate never lowers it.
+        exact_budget = (
+            obj.return_logprob
+            or params.trace_decode_token_ids is not None
+            or params.replay_exit_depths is not None
+        )
+        input_token_num = len(input_ids)
+        max_new_tokens = params.max_new_tokens
+        context_max_new_tokens = self.max_req_len - input_token_num
+        if max_new_tokens is not None and max_new_tokens > context_max_new_tokens:
+            if allow_auto_truncate and not exact_budget:
+                logger.warning(
+                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
+                    f"exceeds the model's maximum context length ({self.max_req_len} tokens "
+                    "on this server). Truncating max_new_tokens."
+                )
+                params.max_new_tokens = max(0, context_max_new_tokens)
+            else:
+                total_tokens = max_new_tokens + input_token_num
+                error_msg = (
+                    "Requested token count exceeds the model's maximum context length. "
+                    f"{get_context_length_sentence(self.max_req_len)} "
+                    f"You requested a total of {total_tokens} "
+                    f"tokens: {input_token_num} tokens from the input messages and "
+                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
+                    f"of tokens in the input messages or the completion to fit within the limit."
+                )
+                raise ValueError(error_msg)
+
         vocab_size = self.server_args.model_config.vocab_size
         if not isinstance(obj.return_logprob, bool):
             raise ValueError("return_logprob must be a boolean.")
+        if not isinstance(obj.require_reasoning, bool):
+            raise ValueError("require_reasoning must be a boolean.")
         if (
             isinstance(obj.logprob_start_len, bool)
             or not isinstance(obj.logprob_start_len, int)
@@ -303,8 +353,8 @@ class TokenizerManager:
                 raise ValueError(
                     "Logprobs/forced decoding require disable_radix_cache=True, retraction_mode='none', and chunked_prefill_size=-1."
                 )
-            if len(input_ids) + params.max_new_tokens > self.max_req_input_len:
-                raise ValueError("Scoring/forced output budget exceeds the context length.")
+            if params.max_new_tokens == 0:
+                raise ValueError("Logprobs/forced decoding require max_new_tokens of at least 1.")
             if input_ids.min().item() < 0 or input_ids.max().item() >= vocab_size:
                 raise ValueError("Input token ID is outside the model vocabulary.")
             if 0 <= obj.logprob_start_len < len(input_ids) and (
@@ -316,8 +366,8 @@ class TokenizerManager:
                 )
         depths = params.replay_exit_depths
         if depths is not None:
-            if len(input_ids) + params.max_new_tokens > self.max_req_input_len:
-                raise ValueError("Recorded exit replay exceeds the context length.")
+            if params.max_new_tokens is None:
+                raise ValueError("Recorded exit replay requires max_new_tokens.")
             if len(depths) != params.max_new_tokens - 1 or any(
                 isinstance(depth, bool)
                 or not isinstance(depth, int)
@@ -327,6 +377,7 @@ class TokenizerManager:
                 raise ValueError(
                     "Recorded exit depths must match the output budget and configured depth bounds."
                 )
+        return input_ids
 
     async def _send_one_request(self, obj: TokenizedGenerateReqInput) -> None:
         """Send a prepared generation request directly to the scheduler."""
@@ -351,7 +402,6 @@ class TokenizerManager:
     ) -> AsyncIterator[StrOutput]:
         """Yield replies and abort HTTP work when its waiting client disconnects."""
         state = self.rid_to_state[uid]
-        prefix_sent = False
         try:
             while True:
                 if request is None:
@@ -377,26 +427,44 @@ class TokenizerManager:
                 for reply in pending:
                     if reply.error is not None:
                         raise ValueError(reply.error)
-                    if state.output_prefix and not prefix_sent:
-                        yield StrOutput(
-                            uid=uid,
-                            incremental_output=state.output_prefix,
-                            finished=False,
-                        )
-                        prefix_sent = True
-                    if reply.finished and reply.text is not None:
-                        reply.text = state.output_prefix + reply.text
+                    if reply.request_stats is not None:
+                        state.request_stats = reply.request_stats
                     if reply.finished:
                         self.rid_to_state.pop(uid, None)
                     yield reply
                     if reply.finished:
                         return
+        except Exception:
+            if uid in self.rid_to_state and not self.closed:
+                await self._abort_quietly(uid)
+            raise
         except BaseException:
-            if request is not None and uid in self.rid_to_state and not self.closed:
-                await asyncio.gather(self.abort_request(uid), return_exceptions=True)
+            if uid in self.rid_to_state and not self.closed:
+                # A cancelled or closed waiter cannot rely on awaiting the abort, since a
+                # cancelled response task is cancelled again at each await, so the abort runs as
+                # its own task.
+                task = asyncio.get_running_loop().create_task(self._abort_quietly(uid))
+                self._abort_tasks.add(task)
+                task.add_done_callback(self._abort_tasks.discard)
             raise
         finally:
             self.rid_to_state.pop(uid, None)
+
+    # Adapted from SGLang main (commit 833eee7): python/sglang/srt/managers/tokenizer_manager.py.
+    # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
+    # Removed features: batched requests with a list of request IDs.
+    def create_abort_task(self, obj: GenerateReqInput) -> BackgroundTasks:
+        from fastapi import BackgroundTasks
+
+        # Abort the request if the client is disconnected.
+        async def abort_request() -> None:
+            await asyncio.sleep(2)
+            if obj.uid in self.rid_to_state and not self.closed:
+                await self._abort_quietly(obj.uid)
+
+        background_tasks = BackgroundTasks()
+        background_tasks.add_task(abort_request)
+        return background_tasks
 
     async def _send_batch_request(self, requests: list[TokenizedGenerateReqInput]) -> None:
         """Send prepared requests together to preserve offline batch admission."""
@@ -410,6 +478,7 @@ class TokenizerManager:
         return_logprob: bool,
         logprob_start_len: int,
         top_logprobs_num: int,
+        require_reasoning: bool,
     ) -> list[dict[str, Any]]:
         uids = [self.new_request() for _ in prompts]
         requests = [
@@ -421,10 +490,10 @@ class TokenizerManager:
                 return_logprob=return_logprob,
                 logprob_start_len=logprob_start_len,
                 top_logprobs_num=top_logprobs_num,
+                require_reasoning=require_reasoning,
             )
             for uid, prompt, params in zip(uids, prompts, sampling_params, strict=True)
         ]
-        completed_uids: set[int] = set()
 
         async def collect(uid: int, return_loop_steps: bool) -> dict[str, Any]:
             text = []
@@ -439,11 +508,10 @@ class TokenizerManager:
                     token_id, depth = pair
                     decode_depths.append((token_id, depth))
                 if reply.finished:
-                    completed_uids.add(uid)
                     result = {
                         "text": reply.text if reply.text is not None else "".join(text),
                         "token_ids": reply.token_ids or [],
-                        "meta_info": {"completion_tokens": reply.completion_tokens},
+                        "meta_info": state.build_meta_info(str(uid), reply),
                     }
                     if return_logprob:
                         result["meta_info"].update(state.logprob_meta_info(reply.completion_tokens))
@@ -464,12 +532,13 @@ class TokenizerManager:
             ]
             return await asyncio.gather(*tasks)
         except BaseException:
-            unfinished = (
-                [uid for uid in uids if uid not in completed_uids] if dispatch_started else []
-            )
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            # A started waiter that ends early aborts its own request and drops its state.
+            unfinished = (
+                [uid for uid in uids if uid in self.rid_to_state] if dispatch_started else []
+            )
             if not self.closed:
                 await asyncio.gather(
                     *(self.abort_request(uid) for uid in unfinished), return_exceptions=True
@@ -487,6 +556,7 @@ class TokenizerManager:
         return_logprob: bool = False,
         logprob_start_len: int = -1,
         top_logprobs_num: int = 0,
+        require_reasoning: bool = False,
     ) -> AsyncIterator[list[dict[str, Any]]]:
         """Submit a Python batch and yield its completed outputs in input order."""
         self.auto_create_handle_loop()
@@ -499,7 +569,12 @@ class TokenizerManager:
             return_logprob=return_logprob,
             logprob_start_len=logprob_start_len,
             top_logprobs_num=top_logprobs_num,
+            require_reasoning=require_reasoning,
         )
+
+    async def _abort_quietly(self, uid: int) -> None:
+        """Abort a request whose waiter ended early, ignoring a closing frontend."""
+        await asyncio.gather(self.abort_request(uid), return_exceptions=True)
 
     async def abort_request(self, uid: int) -> None:
         self.rid_to_state.pop(uid, None)

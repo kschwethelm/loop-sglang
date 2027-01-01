@@ -10,6 +10,7 @@ import torch
 from loopsgl.core import ForwardBatch, get_global_ctx
 from loopsgl.distributed import get_tp_info
 from loopsgl.env import ENV
+from loopsgl.kvcache.swa_memory_pool import SWAKVPool
 from loopsgl.utils import div_even, init_logger
 
 from .base import BaseAttnBackend, BaseAttnMetadata
@@ -63,6 +64,7 @@ class FIMetadata(BaseAttnMetadata):
     dtype:              torch.dtype
     wrappers:           list[BatchPrefillWithPagedKVCacheWrapper | BatchDecodeWithPagedKVCacheWrapper]
     initialized:        bool = False
+    swa_out_cache_loc:  torch.Tensor | None = None  # on gpu, hybrid SWA memory only
     # fmt: on
 
     def __post_init__(self) -> None:
@@ -125,6 +127,13 @@ class FlashInferBackend(BaseAttnBackend):
         self.cu_seqlens_k = [empty] * self.num_wrappers
         self.capture_indices: list[torch.Tensor] = []
         self.capture_indptr: list[torch.Tensor] = []
+        # Sliding-window layers read a separate pool through translated locations.
+        self.swa_kv_pool = self.kvcache if isinstance(self.kvcache, SWAKVPool) else None
+        self.use_sliding_window_kv_pool = self.swa_kv_pool is not None
+        if self.use_sliding_window_kv_pool:
+            assert self.window_lefts[0] >= 0, "Hybrid SWA memory needs a sliding window."
+        self.swa_out_cache_loc = empty
+        self.cuda_graph_swa_out_cache_loc = empty
         self.last_event = torch.cuda.Event()
         self.last_event.record()
 
@@ -228,7 +237,11 @@ class FlashInferBackend(BaseAttnBackend):
         metadata = batch.attn_metadata
         assert isinstance(metadata, FIMetadata)
         self._initialize_metadata_once(metadata)
-        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
+        out_loc = batch.out_loc
+        if self.swa_kv_pool is not None and self.swa_kv_pool.is_swa_layer(layer_id):
+            assert metadata.swa_out_cache_loc is not None and sliding_window_size >= 0
+            out_loc = metadata.swa_out_cache_loc
+        self.kvcache.store_kv(k, v, out_loc, layer_id)
         kv_cache = (self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id))
         kv_cache = (_flatten_cache(kv_cache[0]), _flatten_cache(kv_cache[1]))
         wrapper = metadata.wrappers[self._get_wrapper_idx(sliding_window_size)]
@@ -291,7 +304,25 @@ class FlashInferBackend(BaseAttnBackend):
                 kv_indices,
                 kv_start_idx,
             )
+            if self.use_sliding_window_kv_pool and window_left >= 0:
+                assert isinstance(self.kvcache, SWAKVPool)
+                kv_indices.copy_(self.kvcache.translate_loc_from_full_to_swa(kv_indices))
             indices.append(kv_indices)
+
+        swa_out_cache_loc = None
+        if self.use_sliding_window_kv_pool:
+            assert isinstance(self.kvcache, SWAKVPool)
+            n = batch.out_loc.numel()
+            if self.capture is not None and batch.is_decode and padded_size in self.capture_bs:
+                # Graph replay writes through the buffer bound at capture time.
+                swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[:n]
+            else:
+                if self.swa_out_cache_loc.numel() < n:
+                    self.swa_out_cache_loc = torch.empty(
+                        _next_power_of_2(n), dtype=torch.int32, device=device
+                    )
+                swa_out_cache_loc = self.swa_out_cache_loc[:n]
+            swa_out_cache_loc.copy_(self.kvcache.translate_loc_from_full_to_swa(batch.out_loc))
 
         batch.attn_metadata = FIMetadata(
             cu_seqlens_q_cpu=cu_seqlens_q_cpu,
@@ -307,6 +338,7 @@ class FlashInferBackend(BaseAttnBackend):
             seq_lens_cpu=seq_lens_cpu,
             dtype=self.kvcache.dtype,
             wrappers=list(self.decode_wrappers if batch.is_decode else self.prefill_wrappers),
+            swa_out_cache_loc=swa_out_cache_loc,
         )
 
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
@@ -319,6 +351,10 @@ class FlashInferBackend(BaseAttnBackend):
         self.capture_bs = sorted(bs_list)
         self.capture_indices = []
         self.capture_indptr = []
+        if self.use_sliding_window_kv_pool:
+            self.cuda_graph_swa_out_cache_loc = torch.zeros(
+                max_bs, dtype=torch.int32, device=self.device
+            )
         for window_left in self.window_lefts:
             if window_left < 0:
                 self.capture_indices.append(capture.indices)

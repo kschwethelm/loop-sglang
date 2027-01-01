@@ -41,6 +41,9 @@ class EngineConfig:
     json_model_override_args: str = "{}"
     loop_cache_policy: Literal["depth_indexed", "shared", "last_exited"] | None = None
     max_total_tokens: int | None = None
+    # SGLang's hybrid SWA memory: sliding-window layers keep their KV in a smaller pool.
+    swa_full_tokens_ratio: float = 0.8
+    disable_hybrid_swa_memory: bool = False
 
     def __post_init__(self) -> None:
         if self.loop_cache_policy is None:
@@ -48,6 +51,8 @@ class EngineConfig:
         _ = self.model_override_args
         if self.max_total_tokens is not None and self.max_total_tokens < self.page_size:
             raise ValueError("max_total_tokens must be at least page_size.")
+        if not 0 < self.swa_full_tokens_ratio <= 1.0:
+            raise ValueError("--swa-full-tokens-ratio should be in range (0, 1.0].")
         if self.cuda_graph_backend_prefill not in {"breakable", "disabled"}:
             raise ValueError("cuda_graph_backend_prefill must be 'breakable' or 'disabled'.")
         if self.cuda_graph_max_bs_prefill is not None and self.cuda_graph_max_bs_prefill < 1:
@@ -80,6 +85,12 @@ class EngineConfig:
         from loopsgl.models import ModelConfig
 
         return ModelConfig.from_hf(self.hf_config, loop_params=self.loop_params)
+
+    def hybrid_swa_unsupported_reason(self) -> str | None:
+        """Name the setting that keeps sliding-window layers in the full KV pool, if any."""
+        if self.loop_cache_policy == "last_exited":
+            return "last-exited KV"
+        return None
 
     @property
     def max_seq_len(self) -> int:

@@ -78,11 +78,17 @@ class DecodeManager:
         while not cache_manager.check_decode_mem(reqs):
             if len(reqs) <= 1:
                 uid = reqs[0].uid if reqs else None
+                swa = ""
+                if (allocator := cache_manager.swa_allocator) is not None:
+                    swa = (
+                        f", {allocator.swa_available_size()} of {allocator.size_swa} "
+                        "SWA tokens available"
+                    )
                 raise RuntimeError(
                     f"Request {uid} cannot advance after retracting all other decode requests. "
                     f"The next step needs {cache_manager.new_pages_required(reqs)} KV pages, "
                     f"{cache_manager.available_size // cache_manager.page_size} available, "
-                    f"{cache_manager.num_pages} total."
+                    f"{cache_manager.num_pages} total{swa}."
                 )
             req = reqs.pop()
             if retraction_backup is not None:

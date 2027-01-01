@@ -1,9 +1,10 @@
 from __future__ import annotations
+
 from typing import Tuple
+
 import pytest
 import torch
 import torch.nn.functional as F
-
 from loopsgl.benchmark.perf import compare_memory_kernel_perf
 from loopsgl.kernel import indexing
 from loopsgl.utils import call_if_main, init_logger

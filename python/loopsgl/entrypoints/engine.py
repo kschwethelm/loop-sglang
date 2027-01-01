@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import copy
 import multiprocessing as mp
 import queue
 import time
@@ -118,7 +119,7 @@ class Engine:
                 processes.append(process)
             scheduler_infos = wait_ready(server_args.tp_info.size)
             info = min(scheduler_infos, key=lambda entry: entry["max_seq_len"])
-            manager.max_req_input_len = info["max_seq_len"]
+            manager.set_max_req_len(info["max_seq_len"])
             manager.max_loop_depth = info["loop_params"]["loop_steps"] or 1
             process = context.Process(
                 target=cls.run_detokenizer_process_func,
@@ -207,6 +208,7 @@ class Engine:
         return_logprob: bool = False,
         logprob_start_len: int = -1,
         top_logprobs_num: int = 0,
+        require_reasoning: bool = False,
     ) -> dict[str, Any] | list[dict[str, Any]]:
         self.tokenizer_manager._raise_if_unavailable()
         if (prompt is None) == (input_ids is None):
@@ -227,7 +229,7 @@ class Engine:
         normalized = []
         for value in params:
             if isinstance(value, SamplingParams):
-                normalized.append(value)
+                normalized.append(copy.copy(value))
             else:
                 options = dict(value or {})
                 normalized.append(SamplingParams(**options))
@@ -238,6 +240,7 @@ class Engine:
             return_logprob=return_logprob,
             logprob_start_len=logprob_start_len,
             top_logprobs_num=top_logprobs_num,
+            require_reasoning=require_reasoning,
         )
         outputs = await generator.__anext__()
         return outputs[0] if single else outputs
@@ -251,6 +254,7 @@ class Engine:
         return_logprob: bool = False,
         logprob_start_len: int = -1,
         top_logprobs_num: int = 0,
+        require_reasoning: bool = False,
     ) -> dict[str, Any] | list[dict[str, Any]]:
         self.reset_metrics()
         try:
@@ -262,6 +266,7 @@ class Engine:
                     return_logprob=return_logprob,
                     logprob_start_len=logprob_start_len,
                     top_logprobs_num=top_logprobs_num,
+                    require_reasoning=require_reasoning,
                 )
             )
         finally:

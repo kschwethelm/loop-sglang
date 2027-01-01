@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, List, NamedTuple, NoReturn, Tuple, T
 import torch
 
 from loopsgl.core import ForwardBatch, Req
+from loopsgl.env import ENV
 from loopsgl.kernel.batch import prepare_batch_inputs
 from loopsgl.layers.logits_processor import LogitsMetadata
 from loopsgl.managers.io_struct import (
@@ -36,10 +37,12 @@ from loopsgl.managers.scheduler_components.metrics_reporter import (
     PrefillStats,
     SchedulerMetricsReporter,
 )
+from loopsgl.managers.scheduler_components.new_token_ratio_tracker import NewTokenRatioTracker
 from loopsgl.managers.scheduler_components.prefill import PrefillManager
 from loopsgl.managers.scheduler_components.retraction import RetractionManager
 from loopsgl.managers.scheduler_components.table import TableManager
 from loopsgl.model_executor.cuda_event_timer import CudaEventTimer
+from loopsgl.parser.reasoning_parser import ReasoningParser
 from loopsgl.utils import init_logger
 from loopsgl.utils.hf_transformers import get_tokenizer, load_eos_token_ids
 
@@ -89,8 +92,11 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             disable_radix_cache=config.disable_radix_cache,
             kv_cache=self.model_runner.kv_cache,
             prefill_loop_steps=config.model_config.prefill_loop_steps,
+            token_to_kv_pool_allocator=self.model_runner.token_to_kv_pool_allocator,
+            sliding_window_size=self.model_runner.sliding_window_size,
         )
         self.decode_manager = self._create_decode_manager()
+        self.init_new_token_ratio_tracker()
         self.retraction_mode = config.retraction_mode
         self.num_retracted_reqs = 0
         self.num_recomputed_tokens = 0
@@ -137,7 +143,55 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             prefix_insert_limit=self._prefix_insert_limit,
             loop_steps=config.model_config.loop_steps,
             prefill_loop_steps=config.model_config.prefill_loop_steps,
+            think_end_ids=self._get_think_end_ids(),
         )
+
+    def _get_think_end_ids(self) -> List[int] | None:
+        """Token IDs that end the reasoning of the configured parser, or None without any."""
+        if self.config.reasoning_parser is None:
+            return None
+        try:
+            reasoning_parser = ReasoningParser(
+                model_type=self.config.reasoning_parser,
+                stream_reasoning=False,
+                tokenizer=self.tokenizer,
+            )
+        except ValueError as e:
+            # A parser registered by a plugin exists only in the processes that import it.
+            logger.warning_rank0(f"Reasoning tokens are not counted: {e}")
+            return None
+        think_end_ids = reasoning_parser.detector.get_think_end_token_ids(self.tokenizer)
+        if not think_end_ids:
+            logger.warning_rank0(
+                "Reasoning tokens are not counted: think_end_token "
+                f"{reasoning_parser.detector.think_end_token!r} has no usable token ids."
+            )
+        return think_end_ids or None
+
+    def init_new_token_ratio_tracker(self) -> None:
+        self.new_token_ratio_tracker = NewTokenRatioTracker.from_config(
+            self.config.schedule_conservativeness
+        )
+
+    @property
+    def new_token_ratio(self) -> float | None:
+        """The ratio admission charges running decodes at, or None for greedy admission."""
+        if self.config.admission_policy == "greedy":
+            return None
+        return self.new_token_ratio_tracker.current
+
+    def update_new_token_ratio_after_retract(self) -> Tuple[float, float]:
+        """Re-estimate the ratio from the decode requests a retraction kept.
+
+        Returns the old and the new ratio.
+        """
+        old_ratio = self.new_token_ratio_tracker.current
+        self.new_token_ratio_tracker.current = (
+            NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
+                list(self.decode_manager.running_reqs)
+            )
+        )
+        return old_ratio, self.new_token_ratio_tracker.current
 
     def is_fully_idle(self) -> bool:
         """Require all resident, queued, and pending-result work to have drained."""
@@ -165,6 +219,8 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             return
         logger.info_rank0("Scheduler is idle, waiting for new reqs...")
         self.cache_manager.check_integrity()
+        # reset token ratio
+        self.new_token_ratio_tracker.reset()
 
     def shutdown(self) -> None:
         """Synchronize outstanding device work and release retraction and model runner resources."""
@@ -221,7 +277,10 @@ class BaseScheduler(SchedulerIOMixin, ABC):
                 or params.replay_exit_depths is not None
                 or params.trace_decode_token_ids is not None
             )
-            if exact_budget and (max_output_len <= 0 or params.max_new_tokens > max_output_len):
+            if exact_budget and (
+                max_output_len <= 0
+                or (params.max_new_tokens is not None and params.max_new_tokens > max_output_len)
+            ):
                 raise ValueError(
                     f"Request {msg.uid}: prompt length {input_len} plus max_new_tokens "
                     f"{params.max_new_tokens} must fit within context length {max_seq_len} "
@@ -232,11 +291,11 @@ class BaseScheduler(SchedulerIOMixin, ABC):
                     f"Input sequence length {input_len} exceeds {max_seq_len}, "
                     f"request {msg.uid} is dropped."
                 )
-            if msg.sampling_params.max_new_tokens > max_output_len:
-                msg.sampling_params.max_new_tokens = max_output_len
-                logger.warning_rank0(
-                    f"Adjust max_new_tokens to {max_output_len} for request {msg.uid}."
-                )
+            # As SGLang's init_req_max_new_tokens: without an output limit, generate up to the
+            # context length. The tokenizer manager has already rejected, or with
+            # --allow-auto-truncate lowered, a limit above the remaining context.
+            max_new_tokens = params.max_new_tokens if params.max_new_tokens is not None else 1 << 30
+            params.max_new_tokens = max(0, min(max_new_tokens, max_output_len))
             self.prefill_manager.add_one_req(msg)
         elif isinstance(msg, AbortReq):
             self.send_result(
@@ -291,11 +350,18 @@ class BaseScheduler(SchedulerIOMixin, ABC):
         """Allocate KV and snapshot batch metadata without advancing decode lengths."""
         from loopsgl.model_executor.sample import make_device_tensor
 
+        # free out-of-window swa tokens
+        batch.maybe_evict_swa(
+            self.cache_manager,
+            launches_before_result=self.launches_before_result,
+            chunked_prefill_size=self.config.chunked_prefill_size,
+        )
         self.cache_manager.allocate_paged(
             batch.reqs,
             num_running_reqs=self.table_manager.allocated_size,
             is_prefill=batch.is_prefill,
         )
+        batch.count_batch_idx()
         batch.prepare(self.model_runner.sampler, prepare_sampling=prepare_sampling)
         forward_batch = batch.get_forward_batch()
         self.model_runner.graph_runner.pad_batch(forward_batch)
@@ -373,6 +439,11 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             snapshot.forced_token_ids.record_stream(self.model_runner.stream)
         return data._replace(sample_args=snapshot, logits_metadata=metadata)
 
+    @property
+    def launches_before_result(self) -> bool:
+        """Whether a forward can launch while the previous one still runs."""
+        return not ENV.DISABLE_OVERLAP_SCHEDULING
+
     @abstractmethod
     def _create_model_runner(self, config: SchedulerConfig) -> ModelRunner:
         """Construct the model runner used by this scheduler."""
@@ -411,11 +482,14 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             "scheduler": self.config.scheduler,
             "max_seq_len": self.model_runner.max_seq_len,
             "num_pages": self.model_runner.num_pages,
+            "max_total_num_tokens": self.model_runner.num_pages * self.config.page_size,
             "tp_size": self.config.tp_info.size,
             "loop_params": asdict(self.config.model_config.loop_params),
             "num_retracted_reqs": self.num_retracted_reqs,
             "num_recomputed_tokens": self.num_recomputed_tokens,
         }
+        if self.cache_manager.swa_allocator is not None:
+            info["swa_max_total_num_tokens"] = self.cache_manager.swa_allocator.size_swa
         if self.cuda_event_timer.enabled:
             info["cuda_event_timing"] = self.cuda_event_timer.snapshot(self.batch_phases)
         return info

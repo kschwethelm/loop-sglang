@@ -32,6 +32,7 @@ import numpy as np
 import torch
 
 from loopsgl.core import Req, SamplingParams
+from loopsgl.env import ENV
 from loopsgl.kernel.batch import prepare_batch_inputs
 from loopsgl.managers.schedule_batch import ScheduleBatch
 from loopsgl.managers.scheduler_components.cache import CacheManager
@@ -40,6 +41,7 @@ from loopsgl.managers.scheduler_components.table import TableManager
 from loopsgl.model_executor import ModelRunner
 from loopsgl.model_executor.sample import make_device_tensor
 from loopsgl.server_args import ServerArgs
+from loopsgl.utils import div_ceil
 
 
 @dataclasses.dataclass
@@ -130,6 +132,9 @@ class TorchModelRunner:
             config.page_size,
             self.model_runner.page_table,
             disable_radix_cache=True,
+            kv_cache=self.model_runner.kv_cache,
+            token_to_kv_pool_allocator=self.model_runner.token_to_kv_pool_allocator,
+            sliding_window_size=self.model_runner.sliding_window_size,
         )
         self.prefill_budget = config.max_prefill_tokens
         self.prefill_chunk_budget = config.prefill_chunk_budget
@@ -152,15 +157,47 @@ class TorchModelRunner:
         self.cache_manager.clear()
 
     def max_batch_size(self, input_len: int, output_len: int) -> int:
-        pages_per_req = (
-            input_len + output_len + self.cache_manager.page_size - 1
-        ) // self.cache_manager.page_size
-        return min(self.table_manager.available_size, self.model_runner.num_pages // pages_per_req)
+        pages_per_req = div_ceil(input_len + output_len, self.cache_manager.page_size)
+        size = min(self.table_manager.available_size, self.model_runner.num_pages // pages_per_req)
+        if (allocator := self.cache_manager.swa_allocator) is not None:
+            size = min(size, allocator.size_swa // self.swa_tokens_bound(input_len, output_len))
+        return size
+
+    def kv_capacity_fits(self, input_lens: List[int], output_len: int) -> bool:
+        """Whether the full KV pool and any sliding-window pool hold the static batch."""
+        page_size = self.cache_manager.page_size
+        needed_pages = sum(div_ceil(length + output_len, page_size) for length in input_lens)
+        if needed_pages > self.model_runner.num_pages:
+            return False
+        allocator = self.cache_manager.swa_allocator
+        return allocator is None or allocator.size_swa >= sum(
+            self.swa_tokens_bound(length, output_len) for length in input_lens
+        )
+
+    def swa_tokens_bound(self, input_len: int, output_len: int) -> int:
+        """Bound the sliding-window rows one request holds at once.
+
+        Each prefill chunk retires the rows behind its window, floored to a page, before it
+        allocates. Decode retires them once they reach the eviction interval, but not in its
+        first step, which still holds the last chunk's rows.
+        """
+        page_size = self.cache_manager.page_size
+        chunk = min(input_len, self.prefill_chunk_budget or input_len)
+        interval = max(1, ENV.SWA_EVICTION_INTERVAL.value)
+        bound = max(chunk, interval) + self.cache_manager.sliding_window_size + 3 * page_size
+        pages = min(div_ceil(input_len + output_len, page_size), div_ceil(bound, page_size))
+        return pages * page_size
 
     @torch.inference_mode()
     def forward(self, batch: ScheduleBatch) -> torch.Tensor:
         assert torch.cuda.current_stream(self.device) == self.model_runner.stream
+        batch.maybe_evict_swa(
+            self.cache_manager,
+            launches_before_result=False,
+            chunked_prefill_size=self.prefill_chunk_budget or -1,
+        )
         self.cache_manager.allocate_paged(batch.reqs, num_running_reqs=len(self.reqs))
+        batch.count_batch_idx()
         batch.prepare(self.model_runner.sampler)
         forward_batch = batch.get_forward_batch()
         self.model_runner.graph_runner.pad_batch(forward_batch)
@@ -232,6 +269,9 @@ class TorchModelRunner:
                 table_manager=self.table_manager,
                 watermark=0.0,
                 has_running_reqs=self.table_manager.allocated_size > 0,
+                # Frees and forwards share one stream, as in forward().
+                forward_in_flight=False,
+                chunked_prefill_size=self.prefill_chunk_budget or -1,
             )
             added: List[Req] = []
             for req in pending:
@@ -296,6 +336,17 @@ def prepare_synthetic_inputs_for_latency_test(
         )
         for index, tokens in enumerate(input_ids)
     ]
+
+
+def _append_output_ids(reqs: List[Req], next_token_ids: torch.Tensor) -> None:
+    """Record sampled tokens on the host, as the scheduler's result processing does.
+
+    Decode window eviction measures each request by its host length, so the next decode
+    step retires the rows that fell out of the sliding window.
+    The copy runs after the timed region of each step.
+    """
+    for req, token in zip(reqs, next_token_ids.tolist(), strict=True):
+        req.append_host(token)
 
 
 def start_profile(
@@ -366,14 +417,8 @@ def latency_test_run_once(
             f"Skipping ({batch_size}, {input_len}, {output_len}): exceeds model runner context length"
         )
         return None
-    needed_pages = sum(
-        (length + output_len + model_runner.cache_manager.page_size - 1)
-        // model_runner.cache_manager.page_size
-        for length in lengths
-    )
-    if (
-        batch_size > model_runner.table_manager.available_size
-        or needed_pages > model_runner.model_runner.num_pages
+    if batch_size > model_runner.table_manager.available_size or not (
+        model_runner.kv_capacity_fits(lengths, output_len)
     ):
         print(f"Skipping ({batch_size}, {input_len}, {output_len}): exceeds request/KV capacity")
         return None
@@ -408,6 +453,7 @@ def latency_test_run_once(
             next_token_ids, batch = model_runner.extend(reqs)
         model_runner.synchronize()
         prefill_latency = time.perf_counter() - tic
+        _append_output_ids(reqs, next_token_ids)
         if profile_active:
             stop_profile(profiler, bench_args.profile_activities, trace_filename)
             profile_active = False
@@ -454,6 +500,7 @@ def latency_test_run_once(
             model_runner.synchronize()
             latency = time.perf_counter() - tic
             gpu_latency = model_runner.gpu_model_latency()
+            _append_output_ids(reqs, next_token_ids)
             if profile_active and index >= profile_end - 1:
                 stop_profile(profiler, bench_args.profile_activities, trace_filename)
                 profile_active = False
@@ -511,10 +558,13 @@ def latency_test(server_args: ServerArgs, bench_args: BenchArgs) -> List[dict[st
     graph_sizes = sorted(
         {size for size in bench_args.batch_size if graph_limit is None or size <= graph_limit}
     )
+    # A static batch shares no prefixes, so the runner may build hybrid SWA memory, which
+    # it keeps to schedulers without the radix cache.
     server_args = dataclasses.replace(
         server_args,
         max_running_req=max(bench_args.batch_size),
         cuda_graph_bs=graph_sizes,
+        disable_radix_cache=True,
     )
     model_runner = load_model(server_args)
     result_list: List[dict[str, Any]] = []

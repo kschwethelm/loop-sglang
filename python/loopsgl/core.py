@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from math import isfinite
 from typing import TYPE_CHECKING, List, Literal, Tuple
 
 import torch
+
+from loopsgl.utils.token_sequence_matcher import TokenSequenceMatcher
 
 if TYPE_CHECKING:
     from loopsgl.attention import BaseAttnBackend, BaseAttnMetadata
@@ -30,16 +33,27 @@ class LoopParams:
                 raise ValueError(f"{name} must be a positive integer")
 
 
+# A temperature below this samples greedily, as SGLang's _SAMPLING_EPS.
+_SAMPLING_EPS = 1e-6
+
+# 2**64 / golden ratio: a request's samples get seeds far from each other and from
+# the small seeds clients pick by hand.
+_SAMPLE_SEED_STRIDE = 0x9E3779B97F4A7C15
+
+
 @dataclass
 class SamplingParams:
+    # 0 samples greedily: normalize turns it into a top_k of 1, as SGLang does.
     temperature: float = 0.0
     top_k: int = -1
     top_p: float = 1.0
     ignore_eos: bool = False
-    max_new_tokens: int = 1024
+    # SGLang's default; None generates up to the context length, 0 only runs the prefill.
+    max_new_tokens: int | None = 128
     stop: str | List[str] | None = None
     no_stop_trim: bool = False
     skip_special_tokens: bool = False
+    sampling_seed: int | None = None
     replay_exit_depths: List[int] | None = None  # predetermined exit depths for reproducibility
     return_loop_steps: bool = False
     trace_decode_token_ids: List[int] | None = None
@@ -48,10 +62,22 @@ class SamplingParams:
         self.normalize()
 
     def normalize(self) -> None:
-        """Normalize stop strings to the representation used by the scheduler."""
+        """Normalize stop strings to the representation used by the scheduler, and a near-zero
+        temperature to greedy sampling."""
         from loopsgl.stopping import normalize_stops
 
         self.stop = normalize_stops(self.stop)
+        # Adapted from SGLang main (commit 833eee7): SamplingParams.normalize in
+        # python/sglang/srt/sampling/sampling_params.py.
+        # Global context: verify rejects a temperature that is not a number.
+        if (
+            isinstance(self.temperature, (int, float))
+            and not isinstance(self.temperature, bool)
+            and 0 <= self.temperature < _SAMPLING_EPS
+        ):
+            # top_k = 1 means greedy sampling
+            self.temperature = 1.0
+            self.top_k = 1
 
     def verify(self) -> None:
         """Reject unsupported sampling values before dispatching model work."""
@@ -83,16 +109,44 @@ class SamplingParams:
             or (self.top_k != -1 and self.top_k < 1)
         ):
             raise ValueError("top_k must be -1 (disable) or a positive integer.")
-        if (
-            isinstance(self.max_new_tokens, bool)
-            or not isinstance(self.max_new_tokens, int)
-            or self.max_new_tokens < 1
-        ):
-            raise ValueError("max_new_tokens must be a positive integer.")
+        if self.max_new_tokens is not None:
+            if isinstance(self.max_new_tokens, bool) or not isinstance(self.max_new_tokens, int):
+                raise ValueError("max_new_tokens must be an integer or None.")
+            if self.max_new_tokens < 0:
+                raise ValueError(f"max_new_tokens must be at least 0, got {self.max_new_tokens}.")
+        # Adapted from SGLang main (commit 833eee7): SamplingParams.verify in
+        # python/sglang/srt/sampling/sampling_params.py.
+        if self.sampling_seed is not None:
+            if isinstance(self.sampling_seed, bool) or not isinstance(self.sampling_seed, int):
+                raise ValueError(
+                    f"sampling_seed must be an integer, got {type(self.sampling_seed).__name__}."
+                )
+            if not -(2**63) <= self.sampling_seed <= 2**63 - 1:
+                raise ValueError(
+                    f"sampling_seed must be in [-2**63, 2**63 - 1], got {self.sampling_seed}."
+                )
+
+    # Adapted from SGLang main (commit 833eee7): python/sglang/srt/sampling/sampling_params.py.
+    # Global context: loopsgl rejects n > 1, so every request is its sample 0.
+    def for_sample(self, sample_index: int) -> SamplingParams:
+        """These params for sample `sample_index` of the request's n samples.
+
+        Sample 0 keeps the request's seed, so n=1 is unchanged; the others get seeds
+        of their own, or n samples sharing a seed and prompt would be n copies.
+        """
+        if self.sampling_seed is None or sample_index == 0:
+            return self
+        seed = (self.sampling_seed + sample_index * _SAMPLE_SEED_STRIDE) % (1 << 64)
+        if seed >= 1 << 63:
+            seed -= 1 << 64
+        params = copy.copy(self)
+        params.sampling_seed = seed
+        return params
 
     @property
     def is_greedy(self) -> bool:
-        return (self.temperature <= 0.0 or self.top_k == 1) and self.top_p == 1.0
+        """A top_k of 1 samples the argmax, whatever top_p is, as SGLang's all_greedy."""
+        return self.top_k == 1
 
 
 @dataclass(eq=False)
@@ -105,6 +159,8 @@ class ReqKvInfo:
     reclaimed_versions: int = 0  # only for last-exited KV cache policy
     cache_handle: BaseCacheHandle | None = None
     retraction_backup: RetractionBackup | None = None
+    # Rows below this position have released their sliding-window KV (hybrid SWA pools only).
+    swa_evicted_seqlen: int = 0
 
     @property
     def holds_kv(self) -> bool:
@@ -117,6 +173,7 @@ class ReqKvInfo:
         self.kv_allocated_len = 0
         self.reclaimed_versions = 0  # only for last-exited KV cache policy
         self.cache_handle = None
+        self.swa_evicted_seqlen = 0
 
 
 @dataclass(eq=False)
@@ -131,6 +188,9 @@ class Req:
     return_logprob: bool = False
     logprob_start_len: int = -1
     top_logprobs_num: int = 0
+    # Seed this row samples with in a seeded batch when it has no sampling_seed.
+    filler_seed: int | None = None
+    require_reasoning: bool = False
     fill_ids: torch.Tensor = field(init=False)
     device_len: int = field(default=0, init=False)
     inflight_middle_chunks: int = field(default=0, init=False)
@@ -140,6 +200,19 @@ class Req:
     stop_checker: StopChecker | None = field(default=None, init=False)
     is_retracted: bool = field(default=False, init=False)
     retraction_count: int = field(default=0, init=False)
+    # The retraction_count of the last RequestOutputStats sent; None before any.
+    request_stats_retraction_count: int | None = field(default=None, init=False)
+    # Prompt tokens served from the prefix cache at the first admission.
+    cached_tokens: int = field(default=0, init=False)
+    # Output tokens up to and including the end of the reasoning.
+    reasoning_tokens: int = field(default=0, init=False)
+    # Whether the reasoning phase has finished (only meaningful with require_reasoning).
+    _is_reasoning_over: bool = field(default=False, init=False)
+    _think_end_matcher: TokenSequenceMatcher | None = field(default=None, init=False)
+    _think_end_match_len: int = field(default=0, init=False)
+    # Extend and decode batches this request joined since admission, as in SGLang.
+    extend_batch_idx: int = field(default=0, init=False)
+    decode_batch_idx: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         assert self.origin_input_ids.is_cpu and self.origin_input_ids.ndim == 1
@@ -190,12 +263,49 @@ class Req:
     def finished(self) -> bool:
         return self.finished_reason is not None
 
+    # Adapted from SGLang main (commit 833eee7): python/sglang/srt/managers/req.py.
+    # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
+    def take_request_stats_due(self) -> bool:
+        """Whether this output row carries the request's stats, recording the
+        send: due on the first output, the first after each retraction, and the
+        finished row."""
+        if self.request_stats_retraction_count != self.retraction_count or self.finished():
+            self.request_stats_retraction_count = self.retraction_count
+            return True
+        return False
+
+    # Adapted from SGLang main (commit 833eee7): python/sglang/srt/managers/req.py.
+    # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
+    # Removed features: the lookahead token of detectors that are not ported.
+    def update_reasoning_tokens(self, token_id: int | List[int], think_end_ids: List[int]) -> None:
+        if self._is_reasoning_over:
+            return
+
+        if not isinstance(token_id, list):
+            token_id = [token_id]
+
+        if self._think_end_matcher is None:
+            self._think_end_matcher = TokenSequenceMatcher(think_end_ids)
+
+        matched = self._think_end_match_len
+        for position, token in enumerate(token_id):
+            matched = self._think_end_matcher.advance(matched, token)
+            if matched == len(self._think_end_matcher):
+                self.reasoning_tokens += position + 1
+                self._is_reasoning_over = True
+                return
+
+        self._think_end_match_len = matched
+        self.reasoning_tokens += len(token_id)
+
     def reset_for_retract(self) -> None:
         """Retain token history and output limits while dropping released GPU state."""
         assert self.device_len == self.total_len, "Drain outstanding results before retraction."
         assert self.inflight_middle_chunks == 0
         self.retraction_count += 1
         self.is_retracted = True
+        self.extend_batch_idx = 0
+        self.decode_batch_idx = 0
         self.kv.reset_device_state()
 
     @property

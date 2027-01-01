@@ -157,6 +157,7 @@ class CDBScheduler(BaseScheduler):
             data.sample_args.temperatures,
             data.sample_args.top_k,
             data.sample_args.top_p,
+            data.sample_args.sampling_seeds,
             data.sample_args.forced_token_ids,
         ):
             if tensor is not None:
@@ -452,6 +453,8 @@ class CDBScheduler(BaseScheduler):
                 ),
             )
             self.num_retracted_reqs += len(victims)
+            if victims:
+                self.update_new_token_ratio_after_retract()
             self.recovery_deferred = bool(victims)
             if self.retraction_mode == "recompute":
                 self.deferred_recompute.extend(victims)
@@ -479,7 +482,9 @@ class CDBScheduler(BaseScheduler):
         ):
             # Restore before fresh admission without draining other requests' token stages.
             self.stream.wait_stream(self.model_runner.stream)
-            resumed = self.retraction_manager.resume_retracted_reqs()
+            resumed = self.retraction_manager.resume_retracted_reqs(
+                new_token_ratio=self.new_token_ratio
+            )
             if resumed:
                 self._prelude_successors(tuple(resumed))
         if self.prefill_manager.runnable:
@@ -493,6 +498,7 @@ class CDBScheduler(BaseScheduler):
                 self.prefill_budget,
                 reserved_size=reserved,
                 allow_new_requests=not (self.retraction_manager.runnable or self.recovery_deferred),
+                new_token_ratio=self.new_token_ratio,
             )
         return None
 
@@ -526,6 +532,9 @@ class CDBScheduler(BaseScheduler):
         elif plan.phase == "core":
             self._run_core(plan.tokens)
         else:
+            # Loops: a coda batch emits the tokens of a decode step, where SGLang
+            # decays the ratio once per decode batch.
+            self.new_token_ratio_tracker.decay_step()
             self._run_coda(plan.tokens)
 
     def _event_loop_iteration(self) -> None:

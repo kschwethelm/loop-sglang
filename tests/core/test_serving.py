@@ -310,3 +310,17 @@ def test_single_token_metrics_are_serializable() -> None:
     saved = json.loads(json.dumps(asdict(metrics), allow_nan=False))
     assert saved["max_itl_ms"] == 0
     assert saved["mean_tpot_ms"] == 0
+
+
+def test_benchmark_rejects_null_output_limit() -> None:
+    """Benchmarks need explicit budgets; a null max_new_tokens would fill the context."""
+    from loopsgl.benchmark.utils import prepare_sampling_params
+
+    with pytest.raises(ValueError, match="explicit max_new_tokens"):
+        prepare_sampling_params(
+            [DatasetRow([8, 9], 2, 4)],
+            ignore_eos=True,
+            extra_request_body={"max_new_tokens": None},
+            replay_exits=False,
+            max_seq_len=128,
+        )

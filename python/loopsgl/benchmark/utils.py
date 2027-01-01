@@ -148,6 +148,11 @@ def prepare_sampling_params(
             params["replay_exit_depths"] = req.exit_depths
         prepared = SamplingParams(**params)
         prepared.verify()
+        if prepared.max_new_tokens is None:
+            raise ValueError(
+                "Benchmark requests need an explicit max_new_tokens; "
+                "null generates up to the context length."
+            )
         if req.prompt_len + prepared.max_new_tokens > max_seq_len:
             raise ValueError("A request exceeds the engine context length.")
         if replay_exits:
