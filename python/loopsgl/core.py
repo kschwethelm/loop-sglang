@@ -12,8 +12,10 @@ from loopsgl.utils.token_sequence_matcher import TokenSequenceMatcher
 
 if TYPE_CHECKING:
     from loopsgl.attention import BaseAttnBackend, BaseAttnMetadata
+    from loopsgl.attention.inkling_sconv_backend import InklingShortConvMetadata
     from loopsgl.kvcache import BaseCacheHandle, BaseKVCachePool
     from loopsgl.kvcache.base import RetractionBackup
+    from loopsgl.kvcache.sconv_pool import SconvCheckpoints, SconvStatePool
     from loopsgl.moe import BaseMoeBackend
     from loopsgl.stopping import StopChecker
 
@@ -159,8 +161,14 @@ class ReqKvInfo:
     reclaimed_versions: int = 0  # only for last-exited KV cache policy
     cache_handle: BaseCacheHandle | None = None
     retraction_backup: RetractionBackup | None = None
-    # Rows below this position have released their sliding-window KV (hybrid SWA pools only).
+    # Rows below this position have released their sliding-window KV, or belong to the prefix
+    # cache (hybrid SWA pools only).
     swa_evicted_seqlen: int = 0
+    # Checkpoints of the short-convolution states that are not in the prefix cache yet, in order:
+    # the tokens before each, and its slot.
+    sconv_checkpoints: List[Tuple[int, int]] = field(default_factory=list)
+    # The checkpoint of the matched prefix, which the first prefill copies.
+    sconv_restore_slot: int | None = None
 
     @property
     def holds_kv(self) -> bool:
@@ -174,6 +182,8 @@ class ReqKvInfo:
         self.reclaimed_versions = 0  # only for last-exited KV cache policy
         self.cache_handle = None
         self.swa_evicted_seqlen = 0
+        assert not self.sconv_checkpoints, "Release the state checkpoints first."
+        self.sconv_restore_slot = None
 
 
 @dataclass(eq=False)
@@ -351,6 +361,10 @@ class ForwardBatch:
     positions: torch.Tensor = field(init=False)
     out_loc: torch.Tensor = field(init=False)
     attn_metadata: BaseAttnMetadata = field(init=False)
+    sconv_metadata: InklingShortConvMetadata = field(init=False)
+    # Copies between requests and checkpoints of the prefix cache, for models with short
+    # convolutions.
+    sconv_checkpoints: SconvCheckpoints | None = field(default=None, init=False)
     metadata_ready: torch.cuda.Event | None = field(default=None, init=False)
     prefill_num_tokens: int | None = field(
         default=None, init=False
@@ -382,6 +396,8 @@ class Context:
     attn_backend: BaseAttnBackend = field(init=False)
     moe_backend: BaseMoeBackend = field(init=False)
     kv_cache: BaseKVCachePool = field(init=False)
+    # Only for models with short convolutions.
+    sconv_state_pool: SconvStatePool = field(init=False)
     _batch: ForwardBatch | None = field(default=None, init=False)
 
     @property

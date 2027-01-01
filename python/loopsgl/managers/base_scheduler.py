@@ -17,6 +17,7 @@ from loopsgl.managers.io_struct import (
     ExitReq,
     FlushCacheReqInput,
     FlushProfileReq,
+    FreezeGCReq,
     GetInternalStateReq,
     ResetMetricsReq,
     SchedulerControlOutput,
@@ -44,6 +45,7 @@ from loopsgl.managers.scheduler_components.table import TableManager
 from loopsgl.model_executor.cuda_event_timer import CudaEventTimer
 from loopsgl.parser.reasoning_parser import ReasoningParser
 from loopsgl.utils import init_logger
+from loopsgl.utils.gc_utils import freeze_gc
 from loopsgl.utils.hf_transformers import get_tokenizer, load_eos_token_ids
 
 if TYPE_CHECKING:
@@ -94,6 +96,7 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             prefill_loop_steps=config.model_config.prefill_loop_steps,
             token_to_kv_pool_allocator=self.model_runner.token_to_kv_pool_allocator,
             sliding_window_size=self.model_runner.sliding_window_size,
+            sconv_state_pool=self.model_runner.sconv_state_pool,
         )
         self.decode_manager = self._create_decode_manager()
         self.init_new_token_ratio_tracker()
@@ -119,6 +122,7 @@ class BaseScheduler(SchedulerIOMixin, ABC):
             table_manager=self.table_manager,
             decode_manager=self.decode_manager,
             max_cpu_bytes=int(config.retraction_cpu_memory_gb * 1024**3),
+            sconv_state_pool=self.model_runner.sconv_state_pool,
             watermark=config.watermark,
             min_free_slots_delay=config.min_free_slots_delay,
         )
@@ -258,6 +262,12 @@ class BaseScheduler(SchedulerIOMixin, ABC):
                 phase="coda" if self.config.scheduler == "cdb" else "decode",
             )
 
+    def handle_freeze_gc(self, recv_req: FreezeGCReq) -> None:
+        """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""
+        freeze_gc("Scheduler")
+        if self.config.tp_info.is_primary():
+            self.send_to_detokenizer.put(recv_req)
+
     def _process_one_msg(self, msg: BaseReq) -> None:
         """Validate and dispatch a request, cancellation, batch, or shutdown message."""
         if isinstance(msg, SchedulerControlReq):
@@ -267,6 +277,8 @@ class BaseScheduler(SchedulerIOMixin, ABC):
                 self._process_one_msg(msg)
         elif isinstance(msg, ExitReq):
             raise KeyboardInterrupt
+        elif isinstance(msg, FreezeGCReq):
+            self.handle_freeze_gc(msg)
         elif isinstance(msg, TokenizedGenerateReqInput):
             logger.debug_rank0("Received user msg: %s", msg)
             input_len, max_seq_len = len(msg.input_ids), self.model_runner.max_seq_len
@@ -364,6 +376,7 @@ class BaseScheduler(SchedulerIOMixin, ABC):
         batch.count_batch_idx()
         batch.prepare(self.model_runner.sampler, prepare_sampling=prepare_sampling)
         forward_batch = batch.get_forward_batch()
+        forward_batch.sconv_checkpoints = batch.prepare_sconv_checkpoints(self.cache_manager)
         self.model_runner.graph_runner.pad_batch(forward_batch)
         input_mapping = prepare_batch_inputs(forward_batch, self.model_runner.page_table)
         if batch.is_prefill:

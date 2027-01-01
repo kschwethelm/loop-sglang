@@ -71,7 +71,7 @@ class RadixTreeNode:
         assert 0 < pos < self.length
         parent = self.parent
 
-        new_node = RadixTreeNode(self.key_fn, self.timestamp)
+        new_node = type(self)(self.key_fn, self.timestamp)
         new_node.set_key_value(self._key[:pos], self._value[:pos])
         new_node.set_parent(parent)
         new_node.ref_count = self.ref_count
@@ -102,6 +102,10 @@ class RadixCacheHandle(BaseCacheHandle):
 class RadixPrefixCache(BasePrefixCache):
     def __init__(self, device: torch.device):
         super().__init__()
+        from loopsgl.kernel.radix import load_radix_module
+
+        # Compiled on first use, which would block the first request that shares a prefix.
+        load_radix_module()
         self.device = device
         self.page_size = get_global_ctx().page_size
         self.key_fn = _get_key_fn(self.page_size)
@@ -203,6 +207,10 @@ class RadixPrefixCache(BasePrefixCache):
 
         return leave_nodes
 
+    def _split_node(self, node: RadixTreeNode, pos: int) -> RadixTreeNode:
+        """Split a node, and return the new parent, which holds the first pos tokens."""
+        return node.split_at(pos)
+
     def _tree_walk(self, input_ids: torch.Tensor) -> Tuple[RadixTreeNode, int]:
         prefix_len = 0
         indice_len = len(input_ids)
@@ -222,7 +230,7 @@ class RadixPrefixCache(BasePrefixCache):
 
             # need to split the node if not fully matched
             if match_len != node.length:
-                node = node.split_at(match_len)
+                node = self._split_node(node, match_len)
                 node.timestamp = tic
                 return node, prefix_len
 

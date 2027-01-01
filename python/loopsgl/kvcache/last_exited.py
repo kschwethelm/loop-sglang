@@ -143,12 +143,13 @@ class LastExitedKVCache(BaseKVCachePool):
         self._free_count = torch.tensor([self.available_slots], dtype=torch.int32, device=device)
         self._row_shape = (local_heads, head_dim)
         self._row_bytes = local_heads * head_dim * dtype.itemsize
-        self._kv_buffer = torch.empty(
+        # Attention kernels multiply whole blocks of values by the weights, including rows that are
+        # not written yet. Their weight is 0, but a NaN or Inf in them would still reach the output.
+        self._kv_buffer = torch.zeros(
             (2, self.layers_per_slot, self.num_kv_slots, local_heads, head_dim),
             dtype=dtype,
             device=device,
         )
-        self._kv_buffer[:, :, 0].zero_()
         self.layer_groups: list[int] = []
         self._buffers: list[torch.Tensor] = []
         for layer in range(num_layers):

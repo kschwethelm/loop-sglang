@@ -12,6 +12,10 @@ _MODEL_REGISTRY = {
     "OuroForCausalLM": (".looped.ouro", "OuroForCausalLM"),
     "RavenForCausalLM": (".looped.huginn", "HuginnForCausalLM"),
     "DoryForCausalLM": (".looped.dory", "DoryForCausalLM"),
+    "Inkling2LoopForConditionalGeneration": (
+        ".looped.inkling2",
+        "Inkling2LoopForConditionalGeneration",
+    ),
 }
 
 

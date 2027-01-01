@@ -58,16 +58,13 @@ def test_dory_sliding_window_size() -> None:
         DoryConfig(recurrent_kv_cache_mode="last_loop")
 
 
-@pytest.mark.parametrize("std", [0.0, -0.1])
-def test_huginn_nonpositive_state_init_std(std: float) -> None:
-    """Nonpositive initialization variance preserves the zero recurrent state."""
+def test_huginn_zero_initial_state() -> None:
+    """The recurrent state starts from zeros."""
     injection = torch.ones(3, 8)
     model = HuginnModel.__new__(HuginnModel)
     model.embed_tokens = SimpleNamespace(forward=lambda input_ids: injection)
     model.prelude = []
     model._embed_scale = 2.0
-    model._state_init = "like-init"
-    model._state_init_std = std
     state, actual_injection = model.forward_prelude(torch.tensor([1, 2, 3]))
     torch.testing.assert_close(state, torch.zeros_like(injection))
     torch.testing.assert_close(actual_injection, injection * 2)

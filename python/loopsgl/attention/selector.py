@@ -24,21 +24,20 @@ def _unsupported_reason(
             return "FlashAttention requires a supported SM8x, SM9x, SM10x, or SM11x GPU"
         if head_dim % 8 or not 0 < head_dim <= 256:
             return "FlashAttention requires head dimensions divisible by 8 and at most 256"
-        if major == 8 and minor and head_dim > 192 and config.model_config.sliding_window_size >= 0:
-            # The windowed FA3 kernels fail to launch on these GPUs.
-            return "FlashAttention sliding windows on SM86/SM89 require head dimensions at most 192"
+        if major == 8 and config.model_config.sliding_window_size >= 0:
+            # The SM8x kernels of sgl-fa3 0.1.0.post1 ignore the window offset of the keys, so contexts
+            # beyond the window lose their newest tokens (sgl-project/sgl-flash-attn#50).
+            return "FlashAttention sliding windows are incorrect on SM8x GPUs"
         if major >= 10 and page_size != 128:
             # FA4 uses TMA for page size 128; other sizes restrict head dimensions.
             return "FA4 paged attention requires a page size of 128"
-        if major == 10 and head_dim > 128:
-            # The pinned FA4 kernel exceeds TMEM capacity with two Q stages.
-            return "FA4 SM10x prefill requires head dimensions at most 128"
-        if major == 11 and head_dim > 176:
-            # Automatic SplitKV rejects head dimensions rounded to 192 or greater.
-            return "FA4 split KV requires head dimensions at most 176"
+        if major >= 10 and head_dim > 128:
+            return "FA4 requires head dimensions at most 128"
         minimum_cuda = (12, 8) if major >= 10 else (12, 3)
         if cuda_version < minimum_cuda:
             return f"FlashAttention requires CUDA {minimum_cuda[0]}.{minimum_cuda[1]} or newer"
+        if config.model_config.has_relative_attention and major != 9:
+            return "The relative position bias requires an SM9x GPU"
     elif backend == "fi":
         if major < 8:
             return "FlashInfer requires SM80 or newer for FP16/BF16 attention"
@@ -46,7 +45,7 @@ def _unsupported_reason(
             return "FlashInfer FA2 requires head dimensions of 64, 128, 256, or 512"
     elif backend == "trtllm":
         if major != 10:
-            # FlashInfer 0.6.6 auto decode selects TRTLLM-gen only on SM10x.
+            # FlashInfer 0.7.7 auto decode selects TRTLLM-gen only on SM10x.
             return "TRTLLM auto decode requires an SM10x GPU"
         if head_dim not in (64, 128, 256):
             return "TRTLLM requires head dimensions of 64, 128, or 256"
@@ -55,9 +54,12 @@ def _unsupported_reason(
 
     try:
         if backend == "fa":
-            module = importlib.import_module("sgl_kernel.flash_attn")
-            if major >= 10 and module.flash_attn_varlen_func_v4 is None:
-                return "FA4 is unavailable in the installed sgl-kernel"
+            if major >= 10 or config.model_config.has_relative_attention:
+                module = importlib.import_module("sglang.kernels.ops.attention.flash_attention_v4")
+                if not module.is_flash_attention_v4_available():
+                    return "FA4 is unavailable in the installed sglang"
+            else:
+                importlib.import_module("sgl_fa3")
         elif backend == "fi":
             module = importlib.import_module("flashinfer")
             if not all(
@@ -76,7 +78,9 @@ def _unsupported_reason(
             ):
                 return "FlashInfer TRTLLM kernels are unavailable"
     except (ImportError, OSError, RuntimeError) as error:
-        return f"backend import failed: {error}"
+        needs_fa4 = backend == "fa" and (major >= 10 or config.model_config.has_relative_attention)
+        hint = "; FA4 needs the `sglang` extra" if needs_fa4 else ""
+        return f"backend import failed: {error}{hint}"
     return None
 
 
@@ -113,17 +117,24 @@ def select_attention_backend(config: EngineConfig) -> tuple[str, int]:
         if capability[0] == 10
         else (["fa", "fi"] if capability[0] in (9, 11) else ["fi", "fa"])
     )
-    if last_exited:
+    if last_exited or model.has_relative_attention:
         candidates = ["fa"]
     if not automatic:
         candidates = [config.attention_backend]
+        if model.has_relative_attention and config.attention_backend != "fa":
+            raise ValueError("A relative position bias requires the fa attention backend.")
 
     rejected: list[str] = []
     for candidate in candidates:
         page_size = config.page_size
         if automatic and candidate == "trtllm" and page_size not in (16, 32, 64):
             page_size = 64
-        elif automatic and capability[0] >= 10 and "fa" in candidate.split(","):
+        elif (
+            automatic
+            and (capability[0] >= 10 or model.has_relative_attention)
+            and "fa" in candidate.split(",")
+        ):
+            # FA4, which also computes the relative position bias, uses TMA for this size.
             page_size = 128
         reasons = [
             f"{backend}: {reason}"
@@ -143,12 +154,8 @@ def select_attention_backend(config: EngineConfig) -> tuple[str, int]:
             logger.info_rank0(f"Skipping attention backend {candidate}: {'; '.join(reasons)}")
 
     hint = ""
-    if (
-        last_exited
-        and capability[0] == 8
-        and capability[1]
-        and model.head_dim > 192
-        and model.sliding_window_size >= 0
-    ):
-        hint = " (for CDB on SM86/SM89 with this model, use --loop-cache-policy shared with the fi backend)"
+    if last_exited and capability[0] == 8 and model.sliding_window_size >= 0:
+        hint = (
+            " (for CDB on SM8x with this model, use --loop-cache-policy shared with the fi backend)"
+        )
     raise ValueError(f"No compatible attention backend: {'; '.join(rejected)}{hint}")

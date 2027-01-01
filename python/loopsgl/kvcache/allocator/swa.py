@@ -178,6 +178,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         # copies a host-resident scalar and blocks until the stream drains.
         self.full_to_swa_index_mapping.index_fill_(0, full_indices, 0)
 
+    def move_swa(self, src_indices: torch.Tensor, dst_indices: torch.Tensor) -> None:
+        """Give the SWA peers of whole pages to other full pages, which have none."""
+        swa_indices = self.full_to_swa_index_mapping[src_indices.to(torch.int64)]
+        self.clear_full_to_swa_mapping(src_indices)
+        self.set_full_to_swa_mapping(dst_indices, swa_indices)
+
     def free_swa(self, free_index: torch.Tensor) -> None:
         """Release the SWA peers of whole pages and clear their mapping."""
         if free_index.numel() == 0:

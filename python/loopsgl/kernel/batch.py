@@ -13,8 +13,24 @@ import triton.language as tl
 
 from loopsgl.core import ForwardBatch
 
+# The scans over a batch specialize on this width.
+_MIN_BATCH_SCAN_WIDTH = 64
 
-@triton.jit
+
+def batch_scan_width(bs: int) -> int:
+    return max(triton.next_power_of_2(bs), _MIN_BATCH_SCAN_WIDTH)
+
+
+# The offsets are rows of one tensor and the locations are slices, so their alignment varies with
+# the batch. Specializing on it would build new kernel variants while serving.
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "req_pool_indices",
+        "start_offset",
+        "end_offset",
+        "out_cache_loc",
+    ]
+)
 def assign_req_to_token_pool(
     req_pool_indices,
     req_to_token,
@@ -64,11 +80,11 @@ def assign_req_to_token_pool_func(
             end_offset,
             out_cache_loc,
             req_to_token.stride(0),
-            triton.next_power_of_2(batch_size),
+            batch_scan_width(batch_size),
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["seq_lens", "extend_lens", "req_pool_indices"])
 def _prepare_batch_inputs(
     seq_lens,
     extend_lens,
@@ -121,7 +137,8 @@ def prepare_batch_inputs(
         req_mapping,
         out_loc,
         IS_DECODE=batch.is_decode,
-        BLOCK_REQS=triton.next_power_of_2(batch.padded_size),
+        # Decode does not scan the batch.
+        BLOCK_REQS=1 if batch.is_decode else batch_scan_width(batch.padded_size),
         BLOCK_TOKENS=256,
     )
     batch.positions = positions

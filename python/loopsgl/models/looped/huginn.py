@@ -224,13 +224,10 @@ class HuginnModel(BaseLoopedModel):
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         self._embed_scale = hf_config.init_values["embed_scale"]
-        self._state_init_std = hf_config.init_values["std"]
-        self._state_init = hf_config.state_init
-        if self._state_init != "zero" and self._state_init_std > 0:
+        if hf_config.state_init != "zero":
             logger.warning_rank0(
-                "Huginn uses random loop-state initialization. "
-                "This makes the forward pass non-deterministic. "
-                "Prefix caching, chunked prefill, and retraction with recomputation can change outputs."
+                f"Huginn starts its loop from zeros. The random state_init={hf_config.state_init!r} "
+                "of the checkpoint is ignored, so that equal inputs give equal states."
             )
 
     def cdb_state_spec(self) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
@@ -246,14 +243,7 @@ class HuginnModel(BaseLoopedModel):
             injection = layer.forward(
                 injection, cache_layer_id=self.prelude_cache_layer_index(layer_id)
             )
-        if self._state_init != "zero" and self._state_init_std > 0:
-            state = torch.empty_like(injection)
-            std = self._state_init_std
-            torch.nn.init.trunc_normal_(state, std=std, a=-3 * std, b=3 * std)
-            state.mul_(self._embed_scale)
-        else:
-            state = torch.zeros_like(injection)
-        return state, injection
+        return torch.zeros_like(injection), injection
 
     def core_step(
         self,

@@ -1,9 +1,9 @@
 # Adapted from SGLang main (833eee79): python/sglang/srt/mem_cache/swa_memory_pool.py and
 # base_swa_memory_pool.py.
 # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
-# Removed features: configurable sub-pool classes (MLA, DSA), custom memory pools, the memory
-# saver, post-capture backing, layer transfer counters, id spaces and KVLayerRouter, scale
-# buffers, PD buffer infos and move_kv_cache.
+# Removed features: the MLA and DSA sub-pool classes, custom memory pools, the memory saver,
+# post-capture backing, layer transfer counters, id spaces and KVLayerRouter, PD buffer infos and
+# move_kv_cache.
 # store_kv() receives the location of the sub-pool it writes: attention backends translate the
 # write locations of sliding-window layers once per forward, as SGLang's backends do, and pass
 # them in place of SGLang's bundled KVWriteLoc.
@@ -12,12 +12,12 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Type
 
 import torch
 
 from .base import BaseKVCachePool
-from .mha_pool import MHAKVCache
+from .mha_pool import MHAKVCache, MHAKVCacheMXFP8
 
 
 class SWAKVPool(BaseKVCachePool):
@@ -38,6 +38,7 @@ class SWAKVPool(BaseKVCachePool):
         swa_attention_layer_ids: List[int],
         full_attention_layer_ids: List[int],
         device: torch.device,
+        pool_class: Type[MHAKVCache] = MHAKVCache,
     ) -> None:
         assert size % page_size == 0 and size_swa % page_size == 0
         self.size = size
@@ -49,7 +50,7 @@ class SWAKVPool(BaseKVCachePool):
         self.full_layer_nums = len(full_attention_layer_ids)
         self.layer_num = self.full_layer_nums + self.swa_layer_nums
         # Each sub-pool reserves its page 0 for padding, as the single pool does.
-        self.full_kv_pool = MHAKVCache(
+        self.full_kv_pool = pool_class(
             num_kv_heads=head_num,
             num_layers=self.full_layer_nums,
             head_dim=head_dim,
@@ -58,7 +59,7 @@ class SWAKVPool(BaseKVCachePool):
             dtype=dtype,
             device=device,
         )
-        self.swa_kv_pool = MHAKVCache(
+        self.swa_kv_pool = pool_class(
             num_kv_heads=head_num,
             num_layers=self.swa_layer_nums,
             head_dim=head_dim,
@@ -99,6 +100,24 @@ class SWAKVPool(BaseKVCachePool):
         pool, layer_id_pool = self._sub_pool(index)
         return pool.v_cache(layer_id_pool)
 
+    def kv_scales(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        pool, layer_id_pool = self._sub_pool(index)
+        assert isinstance(pool, MHAKVCacheMXFP8)
+        return pool.kv_scales(layer_id_pool)
+
+    def dequantize(
+        self,
+        index: int,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        window_left: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # page_table already indexes the sub-pool of this layer, as out_loc does in store_kv.
+        pool, layer_id_pool = self._sub_pool(index)
+        assert isinstance(pool, MHAKVCacheMXFP8)
+        return pool.dequantize(layer_id_pool, page_table, cache_seqlens, cu_seqlens_q, window_left)
+
     def store_kv(
         self, k: torch.Tensor, v: torch.Tensor, out_loc: torch.Tensor, layer_id: int
     ) -> None:
@@ -114,14 +133,16 @@ class SWAKVPool(BaseKVCachePool):
             + self.swa_kv_pool.cpu_copy_size(num_tokens)
         )
 
-    def get_cpu_copy(self, indices: torch.Tensor) -> torch.Tensor:
+    def get_cpu_copy(self, indices: torch.Tensor, swa_start: int = 0) -> torch.Tensor:
         # For SWA, we need to copy KV cache from both full and SWA pools
         # The indices are for the full pool, and we use mapping to get SWA indices
         full_kv_cpu = self.full_kv_pool.get_cpu_copy(indices)
         swa_indices = self.translate_loc_from_full_to_swa(indices.to(torch.int64))
         # Slot 0 is reserved as a dummy slot. Evicted SWA rows leave the out-of-window
         # full KV indices unmapped, so only copy mapped SWA tokens and keep their positions.
+        # A shared prefix can own SWA rows below swa_start, which no later token reads.
         swa_mask = swa_indices > 0
+        swa_mask[:swa_start] = False
         swa_kv_cpu = self.swa_kv_pool.get_cpu_copy(swa_indices[swa_mask])
         return torch.cat(
             [
@@ -143,15 +164,15 @@ class SWAKVPool(BaseKVCachePool):
             raise ValueError("CPU KV backup does not match the SWA pool and token count.")
         swa_mask = kv_cache_cpu[kv_cache_cpu.numel() - num_tokens :].bool()
         num_swa = int(swa_mask.sum())
-        row_shape = self.swa_kv_pool._storage_shape[1:]
+        dtype, row_shape = self.swa_kv_pool.cpu_dtype, self.swa_kv_pool.cpu_row_shape
         full_kv_cpu = (
             kv_cache_cpu[:full_bytes]
-            .view(self.dtype)
+            .view(dtype)
             .view(2, self.full_layer_nums, num_tokens, *row_shape)
         )
         swa_kv_cpu = (
             kv_cache_cpu[full_bytes : kv_cache_cpu.numel() - num_tokens]
-            .view(self.dtype)
+            .view(dtype)
             .view(2, self.swa_layer_nums, num_swa, *row_shape)
         )
         return full_kv_cpu, swa_mask, swa_kv_cpu

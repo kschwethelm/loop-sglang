@@ -40,7 +40,7 @@ class Engine:
         *,
         tp_size: int = 1,
         server_args: ServerArgs | None = None,
-        startup_timeout: float = 600.0,
+        startup_timeout: float | None = None,
         **kwargs: Any,
     ) -> None:
         if isinstance(tp_size, bool) or not isinstance(tp_size, int) or tp_size < 1:
@@ -53,7 +53,7 @@ class Engine:
             )
         elif model_path is not None or kwargs:
             raise ValueError("Pass server_args or model options, not both.")
-        if startup_timeout <= 0:
+        if startup_timeout is not None and startup_timeout <= 0:
             raise ValueError("startup_timeout must be positive.")
         set_ulimit()
         self.server_args = server_args
@@ -71,14 +71,18 @@ class Engine:
 
     @classmethod
     def _launch_subprocesses(
-        cls, server_args: ServerArgs, startup_timeout: float
+        cls, server_args: ServerArgs, startup_timeout: float | None
     ) -> tuple[TokenizerManager, dict[str, Any], list[mp.Process]]:
-        """Bind frontend IPC, launch TP workers, and wait for every process to be ready."""
+        """Bind frontend IPC, launch TP workers, and wait for every process to be ready.
+
+        Without `startup_timeout`, the wait ends only when all processes are ready or one exits,
+        because compiling kernels into empty caches can take longer than any fixed limit.
+        """
         context = mp.get_context("spawn")
         manager = TokenizerManager(server_args)
         ack_queue = context.Queue()
         processes: list[mp.Process] = []
-        deadline = time.monotonic() + startup_timeout
+        deadline = None if startup_timeout is None else time.monotonic() + startup_timeout
 
         def wait_ready(count: int) -> list[Any]:
             replies = []
@@ -88,13 +92,12 @@ class Engine:
                         raise RuntimeError(
                             f"Worker {process.name} exited with code {process.exitcode} during startup."
                         )
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError(
                         "Inference workers did not become ready before startup_timeout."
                     )
                 try:
-                    reply = ack_queue.get(timeout=min(remaining, 0.2))
+                    reply = ack_queue.get(timeout=0.2)
                 except queue.Empty:
                     continue
                 if isinstance(reply, dict) and "error" in reply:
@@ -191,6 +194,20 @@ class Engine:
 
     def flush_cache(self) -> None:
         self._server_info = self._run(self.tokenizer_manager.scheduler_request(FlushCacheReqInput))
+
+    def freeze_gc(self) -> None:
+        """
+        To maintain a high performance server with low latency, we want to reduce the
+        stalls caused by the garbage collector scanning through a large number of objects.
+
+        It is usually helpful to start the server and warm it up with real requests to
+        initialize many of the long-lived objects that do not need to be garbage collected.
+
+        After sufficient warmup, we can call this function to freeze the garbage collector
+        so that all objects created before this point are considered out of scope for garbage
+        collection.
+        """
+        self._run(self.tokenizer_manager.freeze_gc())
 
     def reset_metrics(self) -> None:
         self._server_info = self._run(self.tokenizer_manager.scheduler_request(ResetMetricsReq))

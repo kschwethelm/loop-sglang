@@ -81,7 +81,7 @@ class DecodeManager:
                 swa = ""
                 if (allocator := cache_manager.swa_allocator) is not None:
                     swa = (
-                        f", {allocator.swa_available_size()} of {allocator.size_swa} "
+                        f", {cache_manager.swa_available_size} of {allocator.size_swa} "
                         "SWA tokens available"
                     )
                 raise RuntimeError(

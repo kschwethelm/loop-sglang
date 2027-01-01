@@ -380,18 +380,21 @@ class ParallelLMHead(VocabParallelEmbedding):
 
         return self.project(input_)
 
+    def gather_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        """Concatenate the ranks' vocabulary partitions of [rows, vocabulary] logits."""
+        if self.tp_size == 1:
+            return logits
+        input_shape = logits.shape
+        output_tensor = self._comm.all_gather(logits)
+        if input_shape[0] == 1:
+            return output_tensor.view(1, -1)
+        output_tensor = output_tensor.view((self.tp_size,) + input_shape)
+        output_tensor = output_tensor.permute(1, 0, 2).contiguous()
+        return output_tensor.reshape(input_shape[:1] + (self.tp_size * input_shape[1],))
+
     def project(self, x: torch.Tensor) -> torch.Tensor:
         """Project already selected rows to logits over the unpadded vocabulary."""
-        logits = F.linear(x, self.weight, self.bias)
-        if self.tp_size > 1:
-            input_shape = logits.shape
-            output_tensor = self._comm.all_gather(logits)
-            if input_shape[0] == 1:
-                logits = output_tensor.view(1, -1)
-            else:
-                output_tensor = output_tensor.view((self.tp_size,) + input_shape)
-                output_tensor = output_tensor.permute(1, 0, 2).contiguous()
-                logits = output_tensor.reshape(input_shape[:1] + (self.tp_size * input_shape[1],))
+        logits = self.gather_logits(F.linear(x, self.weight, self.bias))
         if self.num_embeddings_padded != self.num_embeddings:
             # Samplers and the fused greedy path require contiguous logits.
             logits = logits[:, : self.num_embeddings].contiguous()

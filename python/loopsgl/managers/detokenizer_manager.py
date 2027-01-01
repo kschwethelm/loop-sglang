@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import multiprocessing as mp
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List
 
 from loopsgl.managers.io_struct import (
     BaseReq,
     BatchStrOutput,
     BatchTokenIDOutput,
+    FreezeGCReq,
     ScoredStrOutput,
     ScoredTokenIDOutput,
     StrOutput,
@@ -16,6 +17,7 @@ from loopsgl.managers.io_struct import (
     TokenIDOutputWithDepth,
 )
 from loopsgl.utils import ZmqPullQueue, ZmqPushQueue
+from loopsgl.utils.gc_utils import freeze_gc
 from loopsgl.utils.hf_transformers import get_config, get_tokenizer, load_eos_token_ids
 
 if TYPE_CHECKING:
@@ -78,6 +80,7 @@ class DecodeStatus:
     pending_loop_steps: int = 0
     completion_tokens: int = 0
     reasoning_tokens: int = 0
+    unsent_output_ids: List[int] = field(default_factory=list)
 
     def update_loop_steps(self, text: str, current_loop_steps: int | None = None) -> None:
         """Retain character attribution across buffered decoding and final text cleanup."""
@@ -123,6 +126,9 @@ class DetokenizerManager:
         """Decode scheduler messages and return incremental or completed text."""
         while True:
             message = self.recv_from_scheduler.get()
+            if isinstance(message, FreezeGCReq):
+                freeze_gc("Detokenizer Manager")
+                continue
             messages = message.data if isinstance(message, BatchTokenIDOutput) else [message]
             replies = self.detokenize(messages)
             self.send_to_tokenizer.put(
@@ -150,6 +156,9 @@ class DetokenizerManager:
             if msg.completion_tokens is not None:
                 if msg.completion_tokens < s.completion_tokens:
                     raise ValueError("Generated-token counts must be nondecreasing.")
+                # Aborts and prefill-only requests carry a next_token that is not output.
+                if msg.completion_tokens > s.completion_tokens:
+                    s.unsent_output_ids.append(msg.next_token)
                 s.completion_tokens = msg.completion_tokens
             if msg.reasoning_tokens is not None:
                 s.reasoning_tokens = msg.reasoning_tokens
@@ -182,6 +191,9 @@ class DetokenizerManager:
         replies: List[StrOutput] = []
         for msg, read_str, surr_str in zip(msgs, read_texts, surr_texts, strict=True):
             s = self.decode_map[msg.uid]
+            new_ids: List[int] = []
+            if msg.finished or not msg.hold_output_ids:
+                new_ids, s.unsent_output_ids = s.unsent_output_ids, new_ids
             new_text = read_str[len(surr_str) :]
             has_incomplete_char = new_text.endswith("�")
             if s.loop_steps is not None:
@@ -229,6 +241,7 @@ class DetokenizerManager:
                     finish_reason=msg.finish_reason,
                     reasoning_tokens=s.reasoning_tokens,
                     request_stats=msg.request_stats,
+                    output_ids=new_ids,
                 )
             )
             if isinstance(msg, TokenIDOutputWithDepth):

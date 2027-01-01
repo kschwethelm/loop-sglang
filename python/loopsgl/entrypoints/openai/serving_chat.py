@@ -9,9 +9,10 @@
 # speculative-decoding details, sampling masks, LoRA adapters, sessions, custom logit
 # processors, watermarks, multimodal content and controls, request IDs, cache salts, priorities,
 # PD and DP routing and continue_final_message (requests that set any of them are rejected),
-# conversation and custom chat encodings, response templates, template-detected reasoning
-# configuration, tool-result reordering, error aborts with a status code, model-specific request
-# normalization and reasoning effort, the inline Qwen4 think splitter, tool_choice "required" and
+# conversation templates, custom chat encodings other than Inkling 2's (added from SGLang
+# v1.0.1), response templates, template-detected reasoning configuration, tool-result
+# reordering, error aborts with a status code, model-specific request normalization and
+# reasoning effort, the inline Qwen4 think splitter, tool_choice "required" and
 # named tools (with the JSON-array parser and the constraints they need), message-level tools,
 # lossy tokenizers that are encoded straight to IDs, Python chat templates, parallel prompt
 # encoding and the render cache.
@@ -26,10 +27,12 @@ import uuid
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Sequence
 
 import jinja2
+import orjson
 from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
 from loopsgl.core import SamplingParams
+from loopsgl.entrypoints.openai import chat_encoding, chat_encoding_adapters
 from loopsgl.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -173,8 +176,8 @@ def normalize_tool_content(role: str, content):
 def parse_tool_call_arguments(arguments: str) -> dict[str, Any]:
     """Parse OpenAI tool call arguments for chat templates."""
     try:
-        parsed_arguments = json.loads(arguments)
-    except json.JSONDecodeError as exc:
+        parsed_arguments = orjson.loads(arguments)
+    except orjson.JSONDecodeError as exc:
         raise ValueError("Assistant tool call function.arguments must be valid JSON.") from exc
 
     if not isinstance(parsed_arguments, dict):
@@ -237,6 +240,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     e,
                 )
 
+        # Which Python-based chat encoder (if any) bypasses apply_chat_template.
+        self.chat_encoding_spec = self._resolve_chat_encoding_spec()
+        self._encoding_adapter = self._build_chat_encoding_adapter()
+
         # Get default sampling parameters from model's generation config
         self.default_sampling_params = server_args.get_default_sampling_params()
         # Removed features: min_p and repetition_penalty, which loopsgl's sampler does not have.
@@ -273,11 +280,61 @@ class OpenAIServingChat(OpenAIServingBase):
         except Exception:
             self._tokenizer_auto_adds_specials = True
 
+    def _resolve_chat_encoding_spec(self) -> str | None:
+        """Determine which chat encoding spec to use."""
+        return chat_encoding.resolve_chat_encoding_spec(
+            hf_config=self.tokenizer_manager.server_args.hf_config
+        )
+
+    def _build_chat_encoding_adapter(self) -> Optional[chat_encoding_adapters.ChatEncodingAdapter]:
+        if not chat_encoding_adapters.has_chat_encoding_adapter(self.chat_encoding_spec):
+            return None
+        return chat_encoding_adapters.build_chat_encoding_adapter(
+            chat_encoding_adapters.ChatEncodingAdapterContext(
+                chat_encoding_spec=self.chat_encoding_spec,
+                tokenizer=self.tokenizer_manager.tokenizer,
+                reasoning_parser=self.reasoning_parser,
+                tool_call_parser=self.tool_call_parser,
+                chat_hooks=chat_encoding_adapters.ChatOutputHooks(
+                    tool_call_parsing_active=self._tool_call_parsing_active,
+                    history_tool_calls_count=self._get_history_tool_calls_cnt,
+                    tool_call_id=self._process_tool_call_id,
+                ),
+                hf_config=self.tokenizer_manager.server_args.hf_config,
+                inkling2_tool_call_author_name_mode=(
+                    self.tokenizer_manager.server_args.inkling2_tool_call_author_name_mode
+                ),
+            )
+        )
+
+    def _encoding_output(self) -> Optional[chat_encoding_adapters.ChatEncodingOutputAdapter]:
+        if self._encoding_adapter is None:
+            return None
+        return self._encoding_adapter.output
+
     def _request_id_prefix(self) -> str:
         return "chatcmpl-"
 
     def _effective_tools(self, request: ChatCompletionRequest) -> list[Tool]:
         return list(request.tools or [])
+
+    def _encode_messages(
+        self,
+        messages: list[dict[str, Any]],
+        request: ChatCompletionRequest,
+        tools: list[dict] | None = None,
+    ) -> list[int] | None:
+        """Encode messages for custom chat_encoding_spec values.
+
+        Returns prompt_ids if handled, None to use default encoding.
+        """
+        if self._encoding_adapter is not None:
+            return self._encoding_adapter.encode_messages(
+                messages=messages,
+                request=request,
+                tools=tools,
+            )
+        return None
 
     def _tool_call_parsing_active(self, request: ChatCompletionRequest) -> bool:
         """Whether this request's output runs through the tool-call parser.
@@ -414,12 +471,12 @@ class OpenAIServingChat(OpenAIServingBase):
 
     def _prepare_reasoning_effort(self, request: ChatCompletionRequest) -> None:
         reasoning_effort = None
-        # Removed features: the Qwen4, mistral-common and Hunyuan effort handling, chat
-        # encodings and named chat templates.
+        # Removed features: the Qwen4, mistral-common and Hunyuan effort handling and named
+        # chat templates.
         template_kwargs = request.chat_template_kwargs or {}
         reasoning_effort = template_kwargs.get("reasoning_effort")
         # Keep an explicit effort for template rendering and output parsing.
-        if reasoning_effort is None:
+        if reasoning_effort is None or self.chat_encoding_spec is not None:
             template_kwargs.pop("reasoning_effort", None)
 
         if reasoning_effort is not None:
@@ -455,6 +512,8 @@ class OpenAIServingChat(OpenAIServingBase):
     def _process_messages(self, request: ChatCompletionRequest) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
         self._apply_request_defaults(request)
+
+        self._patch_reasoning_skip_special_tokens(request)
 
         effective_tools = self._effective_tools(request)
 
@@ -502,6 +561,10 @@ class OpenAIServingChat(OpenAIServingBase):
         messages = [msg.model_dump() for msg in request.messages]
         for message in messages:
             normalize_assistant_tool_call_arguments(message, strict=True)
+
+        prompt_ids = self._encode_messages(copy.deepcopy(messages), request, tools=tools)
+        if prompt_ids is not None:
+            return MessageProcessingResult(prompt="", prompt_ids=prompt_ids, stop=request.stop)
 
         # As in SGLang, the server template's content format applies, also when the request
         # supplies its own chat_template.
@@ -815,6 +878,29 @@ class OpenAIServingChat(OpenAIServingBase):
         tool_call_parsing_active: bool | None = None,
     ) -> AsyncGenerator[str, None]:
         """Generate SSE chunks for streaming content."""
+        encoding_output = self._encoding_output()
+        if encoding_output is not None:
+            usage = None
+            if continuous_usage_stats:
+                usage = UsageProcessor.calculate_token_usage(
+                    prompt_tokens=prompt_tokens.get(index, 0),
+                    reasoning_tokens=reasoning_tokens.get(index, 0),
+                    completion_tokens=completion_tokens.get(index, 0),
+                    cached_tokens=self._continuous_usage_cached_details(content),
+                ).model_dump()
+            for chunk in encoding_output.stream_chat_chunks(
+                content=content,
+                index=index,
+                request=request,
+                created=created,
+                parser_dict=parser_dict,
+                has_tool_calls=has_tool_calls,
+                finish_reason_type=finish_reason_type,
+                usage=usage,
+            ):
+                yield chunk
+            return
+
         # Global context: replies carry incremental text.
         delta = content["text"]
 
@@ -918,9 +1004,11 @@ class OpenAIServingChat(OpenAIServingBase):
         try:
             ret = None
             text = ""
+            output_ids = []
             async for content in self._generate_request(adapted_request, raw_request):
                 text += content["text"]
-                ret = {**content, "text": text}
+                output_ids += content["output_ids"]
+                ret = {**content, "text": text, "output_ids": output_ids}
         except ValueError as e:
             return self.create_error_response(str(e))
         if ret is None or ret["meta_info"]["finish_reason"] is None:
@@ -946,6 +1034,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """Build chat completion response from generation results"""
         choices = []
 
+        encoding_output = self._encoding_output()
         for idx, ret_item in enumerate(ret):
             finish_reason = ret_item["meta_info"]["finish_reason"]
 
@@ -954,7 +1043,15 @@ class OpenAIServingChat(OpenAIServingBase):
             # Handle reasoning content
             reasoning_text = None
             tool_calls = None
-            if self.reasoning_parser and request.separate_reasoning:
+            if encoding_output is not None:
+                reasoning_text, text, tool_calls, finish_reason = (
+                    encoding_output.parse_chat_response(
+                        request=request,
+                        output_ids=ret_item["output_ids"],
+                        finish_reason=finish_reason,
+                    )
+                )
+            elif self.reasoning_parser and request.separate_reasoning:
                 force_reasoning = self._get_reasoning_from_request(request)
                 try:
                     parser = ReasoningParser(
@@ -976,7 +1073,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
             # Handle tool calls
             effective_tools = self._effective_tools(request)
-            if self._tool_call_parsing_active(request):
+            if encoding_output is None and self._tool_call_parsing_active(request):
                 history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
                 try:
                     tool_calls, text, finish_reason = self._process_tool_calls(
@@ -1159,6 +1256,16 @@ class OpenAIServingChat(OpenAIServingBase):
                 tool_calls = getattr(msg, "tool_calls", None)
                 idx += len(list(tool_calls)) if tool_calls is not None else 0  # noqa
         return idx
+
+    def _patch_reasoning_skip_special_tokens(self, request: ChatCompletionRequest) -> None:
+        """Keep parser-specific reasoning markers in the decoded text.
+
+        Some reasoning parsers rely on special-token delimiters that would be
+        removed during detokenization when ``skip_special_tokens=True``.
+        """
+        # Removed features: the other parsers that need their markers.
+        if self.reasoning_parser == "inkling":
+            request.skip_special_tokens = False
 
     def _get_reasoning_from_request(self, request: ChatCompletionRequest) -> bool:
         """Determine whether reasoning mode should be enabled for this request.

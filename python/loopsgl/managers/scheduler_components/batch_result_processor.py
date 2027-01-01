@@ -65,6 +65,9 @@ class SchedulerBatchResultProcessor:
                 if is_middle_chunk:
                     req.inflight_middle_chunks -= 1
                     assert req.inflight_middle_chunks >= 0
+                    if self.cache_manager.hybrid_cache is not None and req.kv.holds_kv:
+                        # Other requests can resume from the checkpoints of a running prefill.
+                        self.cache_manager.cache_req(req, finished=False)
                     continue
                 # Overlap scheduling can leave a decode in flight after a request finishes.
                 if req.finished():
@@ -121,6 +124,10 @@ class SchedulerBatchResultProcessor:
                         ),
                         stop_buffer_length=(
                             req.stop_checker.buffer_length if req.stop_checker is not None else 0
+                        ),
+                        hold_output_ids=(
+                            req.stop_checker is not None
+                            and req.stop_checker.check_match_stop_str_prefix()
                         ),
                     )
                 )

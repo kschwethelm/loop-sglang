@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loopsgl"
-version = "0.2.0.dev1"
+version = "0.2.0.dev2"
 description = "Serving looped language models with a runtime that originated in Mini-SGLang and increasingly follows SGLang."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,23 +24,24 @@ dependencies = [
     "accelerate",
     "msgpack",
     "modelscope",
-    "torch<2.10.0",
     "transformers>=5.24.0,<=5.24.1",
-    "flashinfer-python==0.6.6",
     "pyzmq",
     "uvicorn",
     "fastapi",
     "prompt_toolkit",
     "openai",
-    "apache-tvm-ffi>=0.1.4",
-    "sgl-kernel==0.3.21",
-    "quack-kernels==0.3.2",
-    "nvidia-cutlass-dsl==4.4.1",
+    "apache-tvm-ffi==0.1.11",
     "aiohttp>=3.14.3",
     "orjson>=3.13.0",
     "numpy>=2.2.6",
     "tqdm>=4.70.1",
     "jsonschema>=4.26.0",
+    "torch==2.15.0",
+    "flashinfer-python[cu13]==0.7.7",
+    "sglang-kernel==0.4.12",
+    "cuda-toolkit[curand,nvcc]>=13.4.1.0",
+    "sgl-fa3==0.1.0.post1 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "tml-renderers==0.4.2 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'",
 ]
 
 [project.scripts]
@@ -57,6 +58,10 @@ dev = [
 ]
 eval = [
     "lm-eval[math]>=0.4.13,<0.5",
+]
+sglang = [
+    "sglang==1.0.1",
+    "torchvision==0.29.2",
 ]
 
 [tool.setuptools]
@@ -106,4 +111,36 @@ addopts = [
 markers = [
     "cuda(devices=1): needs at least this many CUDA devices; skipped when fewer are visible",
     "slow: long-running or large-checkpoint tests (deselect with -m 'not slow')",
+]
+# As in SGLang, torch comes from the CUDA 13.4 index, since PyPI's wheel is built for CUDA 13.2.
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu134", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cu134", marker = "sys_platform == 'linux'" }]
+
+# SGLang pins its whole environment, including a transformers release older than ours.
+# Only `sglang.kernels` is used here, so this list replaces SGLang's pins with the packages that
+# importing it needs beyond our own dependencies, at SGLang's versions.
+# `sglang.kernels.ops.gemm.inkling2_marlin_sm90` needs compressed-tensors, gguf, sentencepiece and
+# torchvision, which other kernels load without. Other parts of SGLang may fail to import.
+# Review the list whenever the `sglang` extra is bumped.
+[[tool.uv.dependency-metadata]]
+name = "sglang"
+version = "1.0.1"
+requires-dist = [
+    "compressed-tensors==0.18.0",
+    "cuda-toolkit[nvcc]",
+    "einops",
+    "gguf",
+    "meteorjson>=3.13.0,<4",
+    "msgspec",
+    "ninja",
+    "nvidia-cutlass-dsl[cu13]==4.8.0",
+    "pybase64",
+    "quack-kernels==0.6.5",
+    "sentencepiece==0.2.1",
 ]

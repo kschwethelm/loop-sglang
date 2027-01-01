@@ -26,11 +26,13 @@ class ServerArgs(SchedulerConfig):
     server_port: int = 1919
     silent_output: bool = False
     default_chat_template_kwargs: dict[str, Any] | None = None
+    inkling2_tool_call_author_name_mode: str | None = None
     tool_call_parser: str | None = None
     trust_request_chat_template: bool = False
     allow_auto_truncate: bool = False
     stream_response_default_include_usage: bool = False
     enable_cache_report: bool = False
+    skip_server_warmup: bool = False
     sampling_defaults: str = "model"
 
     def __post_init__(self) -> None:
@@ -146,6 +148,19 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
     )
 
     parser.add_argument(
+        "--inkling2-tool-call-author-name-mode",
+        type=str,
+        choices=["tool_name", "independent", "drop_name"],
+        default=ServerArgs.inkling2_tool_call_author_name_mode,
+        help="The tool-call header an inkling2 checkpoint writes, which chat prompts render past "
+        "tool calls with, between <|message_model|> and <|content_invoke_tool_json|>. "
+        "'tool_name': the tool's name (Inkling-2-Mini). 'independent': the assistant message's "
+        "own name, empty when it has none. 'drop_name': assistant message names are dropped, so "
+        "the header is always empty. Default: the checkpoint's config.json "
+        "text_config.tool_call_author_name_mode, else 'tool_name'. Other models ignore it.",
+    )
+
+    parser.add_argument(
         "--trust-request-chat-template",
         action="store_true",
         default=ServerArgs.trust_request_chat_template,
@@ -206,6 +221,13 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         default=ServerArgs.enable_cache_report,
         help="Return number of cached tokens in usage.prompt_tokens_details "
         "for each openai request.",
+    )
+
+    parser.add_argument(
+        "--skip-server-warmup",
+        action="store_true",
+        default=ServerArgs.skip_server_warmup,
+        help="If set, skip warmup.",
     )
 
     # --- Looped model specific arguments ---
@@ -474,6 +496,14 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
     )
 
     parser.add_argument(
+        "--kv-cache-dtype",
+        choices=["auto", "mxfp8"],
+        default=ServerArgs.kv_cache_dtype,
+        help='Data type for the KV cache. "auto" uses the model data type. "mxfp8" stores FP8 with '
+        "one scale per 32 elements, for Inkling 2 on Hopper GPUs (SM90).",
+    )
+
+    parser.add_argument(
         "--attention-backend",
         "--attn",
         type=validate_attn_backend,
@@ -520,6 +550,14 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> None:
         help="The ratio of SWA layer KV tokens / full layer KV tokens, regardless of the number "
         "of swa:full layers. It should be between 0 and 1. E.g. 0.5 means if each swa layer has "
         "50 tokens, then each full layer has 100 tokens.",
+    )
+
+    parser.add_argument(
+        "--max-mamba-cache-size",
+        type=int,
+        default=ServerArgs.max_mamba_cache_size,
+        help="The number of state checkpoints that the prefix cache can hold for a model with "
+        "short convolutions. By default three per running request.",
     )
 
     parser.add_argument(
@@ -584,7 +622,7 @@ def _from_cli_args(args: argparse.Namespace, run_shell: bool = False) -> Tuple[S
     kwargs["dtype"] = get_and_verify_dtype(
         get_config(
             kwargs["model_path"], parse_model_override_args(kwargs["json_model_override_args"])
-        ),
+        ).get_text_config(),
         kwargs["dtype"],
     )
     kwargs["tp_info"] = DistributedInfo(0, kwargs["tensor_parallel_size"])

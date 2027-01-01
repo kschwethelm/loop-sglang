@@ -10,5 +10,6 @@ when you register a parser.
 """
 
 TOOL_CALL_PARSER_NAMES = [
+    "inkling2",
     "qwen3_coder",
 ]

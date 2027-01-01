@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List
 
@@ -33,6 +34,26 @@ class BaseAttnBackend(ABC):
         A non-negative sliding_window_size enables sliding window attention over that many preceding tokens, as in SGLang.
         """
         ...
+
+    def forward_rel_bias(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        rel_bias: torch.Tensor,
+        layer_id: int,
+        batch: ForwardBatch,
+        *,
+        sliding_window_size: int = -1,
+        decode_epilogue: Callable[..., torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Attend as forward does, with a bias on the logits of the nearest tokens.
+
+        rel_bias has shape (tokens, heads, extent); its last dimension is the distance.
+        Prefill returns the output in FP32 and the log-sum-exp of each token and head.
+        Decode returns decode_epilogue applied to the partials of the split-KV kernel.
+        """
+        raise ValueError("This attention backend does not support a relative position bias")
 
     @abstractmethod
     def prepare_metadata(self, batch: ForwardBatch) -> None: ...

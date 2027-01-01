@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
 import torch
@@ -76,6 +76,11 @@ class ExitReq(BaseReq):
 
 
 @dataclass
+class FreezeGCReq(BaseReq):
+    """Freeze the garbage collector of the scheduler and detokenizer processes."""
+
+
+@dataclass
 class SchedulerControlReq(BaseReq):
     """Identify a scheduler control operation applied when generation is idle."""
 
@@ -146,6 +151,7 @@ class TokenIDOutput(BaseReq):
     skip_token: bool = False
     stop_text: str | None = None
     stop_buffer_length: int = 0
+    hold_output_ids: bool = False  # the token may belong to a stop string
     skip_special_tokens: bool = False
     loop_steps: int | None = None  # core steps used to produce next_token
     completion_tokens: int | None = None
@@ -186,6 +192,8 @@ class StrOutput(BaseReq):
     finish_reason: dict[str, Any] | None = None
     reasoning_tokens: int = 0
     request_stats: RequestOutputStats | None = None
+    # Tokens generated since the previous reply, with the matched stop token as in SGLang.
+    output_ids: List[int] = field(default_factory=list)
 
 
 @dataclass(kw_only=True)

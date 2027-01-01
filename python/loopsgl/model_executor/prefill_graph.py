@@ -40,11 +40,27 @@ from loopsgl.utils.breakable_graph import (
 
 if TYPE_CHECKING:
     from loopsgl.attention import BaseAttnBackend
+    from loopsgl.attention.inkling_sconv_backend import PrefillGraphSconvMetadata
     from loopsgl.models import BaseLLMModel
 
     from .config import EngineConfig
 
 logger = init_logger(__name__)
+
+# The default buckets of models with short convolutions, whose many layer visits make each graph
+# expensive to capture. The sizes include 64, 80, 256, 512 and 1024, where kernels of Inkling 2
+# switch, so that padding rarely selects another one. Above 1,024 tokens, SGLang's sizes and the
+# token limit follow.
+SCONV_PREFILL_GRAPH_BUCKETS = (
+    *(4, 8, 16, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256),
+    *(320, 384, 448, 512, 640, 768, 896, 1024),
+)
+# The request rows of the captured convolution kernels, as SGLang derives them for its default
+# chunked prefill size.
+SCONV_PREFILL_GRAPH_MAX_REQ = 16
+# The largest share of padding in buckets above 1,024 tokens. More padding costs a prefill more than
+# the graph saves. Under load, the short launch lets the scheduler process the previous batch sooner.
+SCONV_PREFILL_GRAPH_LONG_PADDING = 1 / 16
 
 
 def prefill_graph_buckets(max_num_tokens: int) -> list[int]:
@@ -81,6 +97,9 @@ class PrefillGraphRunner:
         self.capture_batches: dict[int, ForwardBatch] = {}
         self.num_replays = 0
         self.buckets: list[int] = []
+        self.max_req: int | None = None
+        self.limit_long_padding = False
+        self.sconv_metadata: PrefillGraphSconvMetadata | None = None
         if config.cuda_graph_backend_prefill == "disabled":
             return
         # Every registered model exposes the same hidden-state/logits split.
@@ -88,11 +107,18 @@ class PrefillGraphRunner:
             config.cuda_graph_max_bs_prefill or config.max_forward_len,
             config.max_forward_len,
         )
-        self.buckets = (
-            sorted(config.cuda_graph_bs_prefill)
-            if config.cuda_graph_bs_prefill is not None
-            else prefill_graph_buckets(limit)
-        )
+        has_sconv_state = config.model_config.has_sconv_state
+        if config.cuda_graph_bs_prefill is not None:
+            self.buckets = sorted(config.cuda_graph_bs_prefill)
+        elif has_sconv_state:
+            self.buckets = [size for size in SCONV_PREFILL_GRAPH_BUCKETS if size <= limit]
+            longest = SCONV_PREFILL_GRAPH_BUCKETS[-1]
+            if limit > longest:
+                self.limit_long_padding = True
+                sizes = {size for size in prefill_graph_buckets(limit) if size > longest}
+                self.buckets += sorted(sizes | {limit})
+        else:
+            self.buckets = prefill_graph_buckets(limit)
         if not self.buckets:
             return
         if self.buckets[-1] > limit:
@@ -105,6 +131,15 @@ class PrefillGraphRunner:
         self.output = torch.empty(
             (max_tokens, config.model_config.hidden_size), dtype=config.dtype, device=device
         )
+        # The index of the padding request.
+        self.padding_req_pool_idx = config.max_running_req
+        if has_sconv_state:
+            from loopsgl.attention.inkling_sconv_backend import PrefillGraphSconvMetadata
+
+            self.max_req = min(SCONV_PREFILL_GRAPH_MAX_REQ, config.max_running_req)
+            self.sconv_metadata = PrefillGraphSconvMetadata(
+                get_global_ctx().sconv_state_pool, self.max_req, max_tokens
+            )
         self.pool = torch.cuda.graph_pool_handle()
         barrier = (
             partial(torch.distributed.barrier, group=tp_cpu_group)
@@ -129,7 +164,9 @@ class PrefillGraphRunner:
                     batch = ForwardBatch(
                         size=1,
                         phase="prefill",
-                        req_pool_indices=torch.zeros(1, dtype=torch.int32, device=self.device),
+                        req_pool_indices=torch.full(
+                            (1,), self.padding_req_pool_idx, dtype=torch.int32, device=self.device
+                        ),
                         seq_lens=torch.full((1,), count, dtype=torch.int32, device=self.device),
                         extend_lens=torch.full((1,), count, dtype=torch.int32, device=self.device),
                         seq_lens_cpu=(count,),
@@ -139,6 +176,8 @@ class PrefillGraphRunner:
                     batch.positions = self.positions[:count]
                     batch.out_loc = torch.zeros(count, dtype=torch.int32, device=self.device)
                     batch.prefill_num_tokens = count
+                    if self.sconv_metadata is not None:
+                        self.sconv_metadata.refresh(batch, count)
                     graph = BreakableCUDAGraph()
                     with ctx.forward_batch(batch):
                         for _ in range(2):
@@ -161,6 +200,8 @@ class PrefillGraphRunner:
     def bucket_for(self, batch: ForwardBatch) -> int | None:
         if not batch.is_prefill or not self.buckets:
             return None
+        if self.max_req is not None and batch.size > self.max_req:
+            return None
         count = sum(batch.extend_lens_cpu)
         if count < 1:
             return None
@@ -168,6 +209,8 @@ class PrefillGraphRunner:
         if index == len(self.buckets):
             return None
         bucket = self.buckets[index]
+        if self.limit_long_padding and bucket > SCONV_PREFILL_GRAPH_BUCKETS[-1]:
+            return bucket if bucket - count <= SCONV_PREFILL_GRAPH_LONG_PADDING * bucket else None
         # Upstream rejects replay when padding would more than double the work.
         return bucket if bucket <= 2 * count else None
 
@@ -196,6 +239,8 @@ class PrefillGraphRunner:
         live_batch.prefill_num_tokens = count
         with get_global_ctx().forward_batch(live_batch):
             attn_backend.prepare_metadata(live_batch)
+            if self.sconv_metadata is not None:
+                self.sconv_metadata.refresh(live_batch, bucket)
             live_batch.record_metadata_ready()
             batch.metadata_ready = live_batch.metadata_ready
             batch.attn_metadata = live_batch.attn_metadata

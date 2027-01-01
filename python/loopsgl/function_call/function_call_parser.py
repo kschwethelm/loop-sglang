@@ -1,8 +1,9 @@
 # Adapted from SGLang main (commit 833eee7): python/sglang/srt/function_call/function_call_parser.py.
 # Licensed under the Apache License, Version 2.0. See LICENSES/sglang.txt.
-# Removed features: detectors other than Qwen3CoderDetector, the tool_choice, prefix and
-# constrained constructor arguments with the required-tool parser, response-template parsing,
-# the tool strict level, and the structural-tag and JSON-schema constraints of constrained decoding.
+# Removed features: detectors other than Qwen3CoderDetector and Inkling2Detector, the tool_choice,
+# prefix and constrained constructor arguments with the required-tool parser, response-template
+# parsing, the tool strict level, and the structural-tag and JSON-schema constraints of
+# constrained decoding.
 
 import inspect
 import logging
@@ -11,6 +12,7 @@ from typing import Dict, List, Optional, Sequence, Tuple, Type
 from loopsgl.entrypoints.openai.protocol import Tool
 from loopsgl.function_call.base_format_detector import BaseFormatDetector
 from loopsgl.function_call.core_types import ToolCallItem
+from loopsgl.function_call.inkling2_detector import Inkling2Detector
 from loopsgl.function_call.qwen3_coder_detector import Qwen3CoderDetector
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,7 @@ class FunctionCallParser:
     """
 
     ToolCallParserEnum: Dict[str, Type[BaseFormatDetector]] = {
+        "inkling2": Inkling2Detector,
         "qwen3_coder": Qwen3CoderDetector,
     }
 
